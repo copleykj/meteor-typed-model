@@ -27,6 +27,10 @@ export type Selector<T extends Document> =
   | Mongo.Selector<T>
   | string
   | Mongo.ObjectID;
+// Narrows result fields by the selector's literal values ({status: "active"}
+// → status: "active"). A selector value that is NOT a literal of the field's
+// type — a query operator like {$lte: 0} or {$elemMatch: …} — must leave the
+// field's type alone rather than collapse it to `never`.
 export type SelectorToResultType<
   T extends Document,
   S extends Selector<T>,
@@ -35,7 +39,7 @@ export type SelectorToResultType<
   : S extends Mongo.ObjectID
   ? T & { _id: S }
   : z.util.Flatten<
-    T & { [K in keyof S & keyof T]: S[K] extends T[K] ? S[K] : never }
+    T & { [K in keyof S & keyof T]: S[K] extends T[K] ? S[K] : T[K] }
   >;
 
 export type FieldsOf<T> = {
@@ -47,8 +51,14 @@ export type FieldsOf<T> = {
 // (whose values are all `1 | 0 | undefined`), every field in the result type
 // would resolve to `never`, silently destroying type safety on unprojected
 // queries.
+//
+// `-?` strips the optional modifier the homomorphic mapping would otherwise
+// preserve: an optional field's projection entry would be `1 | undefined`,
+// fail SelectedFields' `extends 1` test, and type the field `never`. The
+// result types optional fields as `T[K]` (which still includes `undefined`),
+// i.e. required-but-possibly-undefined rather than absent.
 export type AllFieldsOf<T> = {
-  [_K in keyof T]: 1;
+  [_K in keyof T]-?: 1;
 };
 
 export type SelectedFields<T, F extends FieldsOf<T>> = {
@@ -495,6 +505,10 @@ class Model<
 
   indexes: ModelIndexSpecification[] = [];
 
+  // Pending server-side index creations kicked off by addIndex(); awaited
+  // by ensureIndexesCreated() at the start of every write.
+  private indexCreations: Promise<unknown>[] = [];
+
   private allowRules: AllowRules<z.output<this["schema"]>>[] = [];
   private denyRules: DenyRules<z.output<this["schema"]>>[] = [];
 
@@ -857,6 +871,7 @@ class Model<
     } = {},
   ): Promise<z.output<IdSchema>> {
     await this.ensureValidatorAttached();
+    await this.ensureIndexesCreated();
     const { bypassSchema } = options;
     if (bypassSchema) {
       // bypassSchema is only available on the server
@@ -948,6 +963,7 @@ class Model<
     } = {},
   ): Promise<number> {
     await this.ensureValidatorAttached();
+    await this.ensureIndexesCreated();
     const { bypassSchema = false, ...mongoOptions } = options;
 
     // Note that Meteor's update implementation will drop options that it
@@ -1046,6 +1062,7 @@ class Model<
     insertedId?: z.output<IdSchema> | undefined;
   }> {
     await this.ensureValidatorAttached();
+    await this.ensureIndexesCreated();
     // On client: Check if user is trying to modify protected fields directly
     if (Meteor.isClient && this.protectedFields.size > 0) {
       const modifiedFields = this.extractModifiedFields(modifier);
@@ -1094,6 +1111,7 @@ class Model<
     selector: Selector<z.output<this["schema"]>>,
   ): Promise<number> {
     await this.ensureValidatorAttached();
+    await this.ensureIndexesCreated();
     return this.collection.removeAsync(selector);
   }
 
@@ -1142,6 +1160,12 @@ class Model<
     >;
   }
 
+  /**
+   * Declare an index on the model. On the server the index is created
+   * immediately (createIndexAsync is idempotent); write methods await any
+   * pending creations so unique constraints are in force before the first
+   * write. On the client this only records the specification.
+   */
   addIndex(specification: IndexSpecification, options: IndexOptions = {}) {
     const normalizedIndex = normalizeIndexSpecification(specification);
     const normalizedOptions = normalizeIndexOptions(options);
@@ -1151,6 +1175,25 @@ class Model<
       options: normalizedOptions,
       stringified,
     });
+
+    if (Meteor.isServer) {
+      const creation = this.collection.createIndexAsync(
+        Object.fromEntries(normalizedIndex),
+        Object.fromEntries(normalizedOptions),
+      );
+      // Surfaced by ensureIndexesCreated() on the first write; a bare
+      // rejection here would otherwise crash the process.
+      creation.catch(() => { /* surfaced via ensureIndexesCreated() */ });
+      this.indexCreations.push(creation);
+    }
+  }
+
+  /**
+   * Ensure declared indexes exist before performing write operations —
+   * the same race-avoidance pattern as ensureValidatorAttached().
+   */
+  private async ensureIndexesCreated(): Promise<void> {
+    await Promise.all(this.indexCreations);
   }
 
   /**

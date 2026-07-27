@@ -83,20 +83,25 @@ export const updatedTimestamp = z
   });
 attachCustomJsonSchema(updatedTimestamp, { bsonType: "date" });
 
+// NOT required in the generated $jsonSchema: the transform legitimately
+// resolves to undefined for system-context writes (startup seeds, cron
+// sweepers, tests — anywhere without an ambient user) and for anonymous
+// callers, and `?? undefined` keeps a null userId from failing the
+// bsonType check. A required flag here would make attachValidator reject
+// writes the runtime explicitly permits.
 export const createdUser = foreignKey.optional().transform((v) => {
   if (v) return v;
   try {
-    if (IsInsert.get() || IsUpsert.get()) return Meteor.userId()!;
+    if (IsInsert.get() || IsUpsert.get()) return Meteor.userId() ?? undefined;
   } catch (e) {
     /* ignore */
   }
-  return undefined as unknown as string;
+  // Honest type: system-context writes have no user, so createdBy is
+  // string | undefined (previously cast to `string`, which hid exactly the
+  // failures the required-flag removal above addresses).
+  return undefined;
 });
-attachCustomJsonSchema(
-  createdUser,
-  { bsonType: "string", pattern: Id.source },
-  true,
-);
+attachCustomJsonSchema(createdUser, { bsonType: "string", pattern: Id.source });
 
 export const updatedUser = foreignKey.optional().transform((v) => {
   if (v) return v;

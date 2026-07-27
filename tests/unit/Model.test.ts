@@ -544,7 +544,9 @@ describe("Model", function () {
             name: string;
             createdAt: Date;
             updatedAt: Date;
-            createdBy: string;
+            // string | undefined as of 2.1.0: system-context writes (seeds,
+            // cron) and anonymous callers legitimately have no user.
+            createdBy: string | undefined;
             updatedBy: string | undefined;
           }
         > = true;

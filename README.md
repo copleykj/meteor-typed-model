@@ -318,6 +318,12 @@ PostModel.deny({
 
 For fields that should **never** be modified by client code (like `isAdmin`, `role`, or system metadata), use the `denyUntrusted()` helper instead of writing custom deny rules:
 
+> ⚠️ **`denyUntrusted` marks the schema object IN PLACE** and returns the
+> same reference. Applying it to a shared schema constant marks that schema
+> everywhere it is used. Always call it on a freshly constructed schema
+> expression (as in the example below), or build shared fields through a
+> factory function that returns a new schema per call.
+
 ```typescript
 import { CustomTypes } from 'meteor/typed:model';
 const { denyUntrusted, nonEmptyString } = CustomTypes;

@@ -224,12 +224,13 @@ await TaskModel.updateAsync(
 - `Meteor.Error` on client if validation fails
 
 **Supported MongoDB Operators:**
-- `$set`, `$unset`
+- `$set`, `$setOnInsert`, `$unset`
 - `$inc`, `$mul`, `$min`, `$max`
-- `$push`, `$pull`, `$addToSet`
-- `$pop`, `$pullAll`
-- `$currentDate`, `$setOnInsert`
-- `$bit`, `$rename`
+- `$push`, `$pull`, `$pullAll`, `$addToSet`
+
+Any other operator (`$pop`, `$currentDate`, `$bit`, `$rename`, …) throws
+`Unknown modifier` — the modifier parser cannot validate them against the
+schema, so they are rejected rather than passed through unchecked.
 
 ---
 
@@ -241,10 +242,9 @@ upsertAsync(
   modifier: MongoModifier<z.input<T>>,
   options?: {
     multi?: boolean;
-    bypassSchema?: boolean; // Server-only
   }
 ): Promise<{
-  numberAffected: number;
+  numberAffected?: number;
   insertedId?: z.output<I>;
 }>
 ```
@@ -255,10 +255,14 @@ Updates an existing document or inserts a new one if none match.
 - `selector` - MongoDB selector
 - `modifier` - MongoDB update modifier
 - `options.multi` - Upsert multiple documents (default: `false`)
-- `options.bypassSchema` - **Server-only**: Skip schema validation (default: `false`)
+
+`bypassSchema` is **not** available on upserts — an upsert cannot bypass
+validation because the inserted branch must satisfy the schema
+(`updateAsync` throws "Cannot bypass schema validation when upserting").
 
 **Returns:**
-- Promise resolving to `{ numberAffected, insertedId? }`
+- Promise resolving to `{ numberAffected?, insertedId? }` — both fields are
+  optional; `insertedId` is only present when a new document was inserted.
 
 **Example:**
 
@@ -546,7 +550,7 @@ addIndex(
 ): void
 ```
 
-Adds an index specification to be created when the Model is instantiated on the server.
+Declares an index. On the server the index is created immediately (`createIndexAsync` is idempotent), and every write method awaits pending creations first — so a `unique` constraint is in force before the first write. On the client the specification is only recorded (`model.indexes`).
 
 **Parameters:**
 

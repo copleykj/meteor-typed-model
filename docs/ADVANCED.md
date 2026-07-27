@@ -457,7 +457,7 @@ addIndex(
 ): void
 ```
 
-Adds an index specification to be created when the Model is instantiated on the server.
+Declares an index. On the server the index is created immediately (`createIndexAsync` is idempotent), and every write method awaits pending creations first — so a `unique` constraint is in force before the first write. On the client the specification is only recorded (`model.indexes`).
 
 ### Basic Indexes
 

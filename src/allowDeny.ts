@@ -5,9 +5,13 @@ import type { z } from "zod";
  * Allow/Deny rule callback for insert operations
  * @param userId - The ID of the user attempting the operation (null if not logged in)
  * @param doc - The document being inserted
- * @returns true to allow/deny the operation, false otherwise
+ * @returns true to allow/deny the operation, false otherwise (Meteor 3's
+ * allow-deny awaits promise-returning rules, so async rules are supported)
  */
-export type InsertRule<T> = (_userId: string | null, _doc: T) => boolean;
+export type InsertRule<T> = (
+  _userId: string | null,
+  _doc: T,
+) => boolean | Promise<boolean>;
 
 /**
  * Allow/Deny rule callback for update operations
@@ -22,7 +26,7 @@ export type UpdateRule<T> = (
   _doc: T,
   _fieldNames: string[],
   _modifier: Record<string, any>,
-) => boolean;
+) => boolean | Promise<boolean>;
 
 /**
  * Allow/Deny rule callback for remove operations
@@ -30,7 +34,10 @@ export type UpdateRule<T> = (
  * @param doc - The document being removed
  * @returns true to allow/deny the operation, false otherwise
  */
-export type RemoveRule<T> = (_userId: string | null, _doc: T) => boolean;
+export type RemoveRule<T> = (
+  _userId: string | null,
+  _doc: T,
+) => boolean | Promise<boolean>;
 
 /**
  * Options for allow rules

@@ -17,3 +17,4 @@ import "./unit/AllowDeny.test";
 import "./unit/DenyUntrusted.test";
 import "./unit/DatabaseValidation.test";
 import "./unit/ExistingCollection.test";
+import "./unit/RegressionFixes.test";

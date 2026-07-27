@@ -1,5 +1,56 @@
 # Typed Model Change Log
 
+## v2.1.0
+
+Fixes found building a production app (Posium) on 2.0.0 — three result-type
+bugs, one validator/runtime inconsistency, and `addIndex` doing nothing.
+
+### Features
+
+- **`addIndex` now creates indexes** (server), matching what the docs always
+  claimed. Creation starts immediately (`createIndexAsync` is idempotent) and
+  every write method awaits pending creations first, so `unique` constraints
+  are in force before the first write — the same race-avoidance pattern as
+  `attachValidator`. On the client the specification is still only recorded
+  on `model.indexes`.
+- **Async allow/deny rules are now typed.** Meteor 3's allow-deny awaits
+  promise-returning rules; `InsertRule`/`UpdateRule`/`RemoveRule` now return
+  `boolean | Promise<boolean>`, so role checks and other async authorization
+  work without casts.
+
+### Fixes
+
+- **Optional fields no longer type as `never` on unprojected queries.**
+  `AllFieldsOf<T>` was a homomorphic mapped type, so an optional field's
+  projection entry was `1 | undefined` and failed `SelectedFields`' `extends
+  1` test. It now strips the optional modifier (`-?`); optional fields type
+  as `T[K]` (which still includes `undefined`).
+- **Operator-queried selector fields no longer type as `never`.**
+  `SelectorToResultType` narrowed with `S[K] extends T[K] ? S[K] : never`,
+  which collapsed any field queried with an operator (`{$lte: 0}`,
+  `$elemMatch`, …). The fallback is now the field's own type; literal
+  narrowing (`{status: "active"}` → `status: "active"`) is unchanged.
+- **`withCommon` + `attachValidator` no longer rejects system-context
+  writes.** `createdBy`'s runtime transform explicitly resolves `undefined`
+  when there is no ambient user (startup seeds, cron jobs, tests), but its
+  generated `$jsonSchema` entry was marked required — the DB validator
+  forbade what the runtime permitted. The required flag is removed, a `null`
+  `Meteor.userId()` now coalesces to `undefined` instead of storing `null`
+  (matching `updatedUser`), and `createdBy`'s inferred type is the honest
+  `string | undefined` (it was cast to `string`, hiding exactly these
+  failures). *Type-level change: code that assumed `createdBy: string` may
+  need a narrowing check — hence a minor, not patch, release.*
+
+### Documentation
+
+- `denyUntrusted` marks schemas **in place** — README now warns against
+  applying it to shared schema constants.
+- Corrected the supported update-modifier list (`$pop`, `$currentDate`,
+  `$bit`, `$rename` throw `Unknown modifier`; they were documented as
+  supported).
+- Corrected `upsertAsync` docs: no `bypassSchema` option (upserts cannot
+  bypass validation), and both fields of the result are optional.
+
 ## v2.0.0
 
 ### Breaking Changes
