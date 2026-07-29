@@ -1529,28 +1529,34 @@ class Model<
         )
         .catch(async (e: any) => {
           const detail = e?.message ?? String(e);
+          const conflict = isIndexConflictError(e);
           // A conflict is only harmless if the index already in place enforces
           // what was asked for; anything else leaves the declaration unapplied
-          const equivalent =
-            isIndexConflictError(e) &&
-            (await this.existingIndexEnforces(normalizedIndex, options, indexName));
+          const comparison = conflict
+            ? await this.existingIndexEnforces(normalizedIndex, options, indexName)
+            : { enforces: false };
+          // The remedy has to name the index that actually exists -- the
+          // cosmetic case is precisely "same keys under a different name", and
+          // dropIndex() on the name we asked for would fail with "index not
+          // found"
+          const staleName = comparison.existingName ?? indexName;
           const error = new Error(
-            equivalent
+            comparison.enforces
               ? `typed:model: index "${indexName}" on collection "${this.name}" ` +
-                "already exists under a different name or definition, but it " +
-                "enforces the same constraints, so MongoDB's refusal to " +
-                "redefine it is harmless and writes will continue. To silence " +
-                "this, drop the existing index and restart:\n" +
-                `    db.${this.name}.dropIndex("${indexName}")\n` +
-                `Original error: ${detail}`
-              : isIndexConflictError(e)
-              ? `typed:model: index "${indexName}" on collection "${this.name}" ` +
-                "already exists with DIFFERENT constraints (unique, sparse, " +
-                "partialFilterExpression or expireAfterSeconds), so MongoDB " +
-                "refused to redefine it and the index you declared is NOT in " +
-                "force. Writes will keep failing until you drop the stale " +
+                `already exists as "${staleName}", but it enforces the same ` +
+                "constraints, so MongoDB's refusal to redefine it is harmless " +
+                "and writes will continue. To silence this, drop the existing " +
                 "index and restart:\n" +
-                `    db.${this.name}.dropIndex("${indexName}")\n` +
+                `    db.${this.name}.dropIndex("${staleName}")\n` +
+                `Original error: ${detail}`
+              : conflict
+              ? `typed:model: index "${indexName}" on collection "${this.name}" ` +
+                `already exists as "${staleName}" with DIFFERENT constraints ` +
+                "(unique, sparse, partialFilterExpression or " +
+                "expireAfterSeconds), so MongoDB refused to redefine it and " +
+                "the index you declared is NOT in force. Writes will keep " +
+                "failing until you drop the stale index and restart:\n" +
+                `    db.${this.name}.dropIndex("${staleName}")\n` +
                 `Original error: ${detail}`
               : `typed:model: failed to create index "${indexName}" on ` +
                 `collection "${this.name}": ${detail}`,
@@ -1559,7 +1565,7 @@ class Model<
           // Surface it once, here, rather than only on whichever write happens
           // to run first
           console.error(error.message);
-          if (equivalent) {
+          if (comparison.enforces) {
             return;
           }
           // Re-raised by ensureIndexesCreated() on every write
@@ -1573,24 +1579,29 @@ class Model<
   }
 
   /**
-   * Whether the index MongoDB already has enforces what addIndex() asked for.
-   * Only the constraint-bearing options are compared: a name or key-order
-   * difference changes nothing about what is enforced, while a differing
+   * Whether the index MongoDB already has enforces what addIndex() asked for,
+   * and what that index is called. Only the constraint-bearing options are
+   * compared: a name or key-order difference changes nothing about what is
+   * enforced, while a differing
    * `unique`/`sparse`/`partialFilterExpression`/`expireAfterSeconds` means the
    * declared index is not in force. Anything that prevents the comparison
    * (no such collection, no raw driver) answers "no", so the caller fails
    * closed.
+   *
+   * `existingName` is reported whenever a comparable index was found, even
+   * when it does not enforce the same constraints — it is the name the
+   * dropIndex() remedy has to quote.
    */
   private async existingIndexEnforces(
     index: NormalizedIndexSpecification,
     options: IndexOptions,
     indexName: string,
-  ): Promise<boolean> {
+  ): Promise<{ enforces: boolean; existingName?: string }> {
     let existingIndexes: any[];
     try {
       existingIndexes = await this.collection.rawCollection().indexes();
     } catch (e) {
-      return false;
+      return { enforces: false };
     }
 
     const keyPattern = JSON.stringify(Object.fromEntries(index));
@@ -1601,14 +1612,15 @@ class Model<
       );
     // Same name but different keys: whatever is there, it isn't this index
     if (!existing || JSON.stringify(existing.key) !== keyPattern) {
-      return false;
+      return { enforces: false };
     }
 
-    return ConstraintIndexOptions.every(
+    const enforces = ConstraintIndexOptions.every(
       (option) =>
         normalizeIndexOptionValue((options as Record<string, unknown>)[option]) ===
         normalizeIndexOptionValue(existing[option]),
     );
+    return { enforces, existingName: existing.name };
   }
 
   /**

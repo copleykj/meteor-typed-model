@@ -590,6 +590,8 @@ Declares an index. On the server the index is created immediately (`createIndexA
 - **The existing index enforces the same constraints** (`unique`, `sparse`, `partialFilterExpression` and `expireAfterSeconds` all match — the difference is cosmetic, typically just a name): writes continue against it.
 - **Any of those differs** (a `unique` declaration landing on a non-unique index, or a new `partialFilterExpression`): the index you declared is *not* in force, so writes keep rejecting until you drop the stale index. Continuing here would leave a uniqueness constraint silently unenforced, which is worse than a loud failure.
 
+This cuts both ways: *loosening* a declaration stalls a deploy just as tightening one does. Dropping `{ unique: true }` from an `addIndex` whose index was already created as unique is a constraint mismatch like any other, so writes reject until the old index is dropped — the declaration says the constraint is gone while the database still enforces it. The logged message names the index that actually exists, which is the one `dropIndex()` takes.
+
 Any other index-creation failure (a `unique` index that can't be built over existing duplicates, for instance) also keeps rejecting writes, for the same reason.
 
 Meteor has its own escape hatch for the cosmetic case: setting `Meteor.settings.packages.mongo.reCreateIndexOnOptionMismatch` makes `Mongo.Collection.createIndexAsync` drop and re-create an index whose options mismatch. It only triggers on MongoDB's "An equivalent index already exists with the same name but different options." wording, so it does not cover every conflict — and dropping a large index in production is not free.

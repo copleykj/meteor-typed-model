@@ -39,6 +39,12 @@ plus the fallout found while fixing them.
     an unwrapped one already was, so a `$set` carrying unknown keys inside
     an optional or nullable subdocument is now accepted by the application
     layer. `attachValidator` still rejects it at the database layer.
+  - *Side effect:* `optional(catch)` — `z.enum([…]).catch("draft").optional()`
+    — now gets its catch value on an upsert-insert, where a strict insert
+    leaves the field absent (zod's `ZodOptional` drops a `ZodCatch` result,
+    but not a `ZodDefault` one). The value is a valid, type-correct one for
+    the field; matching zod exactly here would mean re-introducing the
+    `.optional()` wrapper that loses defaults on upsert-inserts.
 - **Recursive schemas survive relaxation.** Recursing through the wrappers
   meant zod 4's getter idiom (`get child() { return Node.optional() }`)
   reached itself again and blew the stack at Model construction;

@@ -795,13 +795,16 @@ describe("2.2.0 regression fixes", function () {
         "the conflict should be recorded exactly once",
       );
       const message = model.indexErrors[0]!.message;
-      assert.include(message, "email_1", "names the conflicting index");
+      assert.include(message, "email_1", "names the index that was declared");
       assert.include(message, model.name, "names the collection");
       assert.include(message, "enforces the same constraints");
+      // The remedy must name the index that actually EXISTS -- this is the
+      // "same keys under a different name" case, so dropIndex("email_1")
+      // would fail with "index not found"
       assert.include(
         message,
-        `db.${model.name}.dropIndex("email_1")`,
-        "spells out the remedy",
+        `db.${model.name}.dropIndex("legacy_email")`,
+        "spells out a remedy that names the existing index",
       );
 
       assert.strictEqual(logs.length, 1, "logged once, not once per write");
@@ -810,6 +813,14 @@ describe("2.2.0 regression fixes", function () {
       await assert.isRejected(
         model.insertAsync({ email: "renamed@example.test" }),
         /duplicate key|E11000/,
+      );
+
+      // The remedy is a copy-paste command, so run exactly what it printed
+      const remedy = /dropIndex\("([^"]+)"\)/.exec(message);
+      assert.ok(remedy, "message should contain a dropIndex() command");
+      await assert.isFulfilled(
+        model.collection.rawCollection().dropIndex(remedy![1]!),
+        "the index named in the remedy should exist",
       );
     });
 
