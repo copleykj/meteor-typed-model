@@ -476,4 +476,141 @@ describe("2.2.0 regression fixes", function () {
       assert.isNull((await model.findOneAsync(id))?.nullableSub);
     });
   });
+
+  describe("index redefinition", function () {
+    // Collect what the package logs, ignoring Meteor's own createIndexAsync
+    // console.error of the raw driver error
+    async function captureLogs<T>(fn: () => Promise<T>): Promise<{
+      result: T;
+      logs: string[];
+    }> {
+      const logs: string[] = [];
+      const original = console.error;
+      console.error = (...args: any[]) => {
+        const line = args.map((a) => String(a)).join(" ");
+        if (line.includes("typed:model:")) {
+          logs.push(line);
+        }
+      };
+      try {
+        const result = await fn();
+        return { result, logs };
+      } finally {
+        console.error = original;
+      }
+    }
+
+    it("surfaces a conflicting index once and keeps writes working", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_index_conflict_${Random.id()}`,
+        schema: z.object({ email: nonEmptyString }),
+      });
+      testModels.add(model);
+
+      // Stale index, as an earlier deploy would have left it
+      await model.collection
+        .rawCollection()
+        .createIndex({ email: 1 }, { unique: true });
+
+      const { logs } = await captureLogs(async () => {
+        // Same keys, different options -> IndexKeySpecsConflict
+        model.addIndex(
+          { email: 1 },
+          { unique: true, partialFilterExpression: { email: { $exists: true } } },
+        );
+
+        // Previously: every write on the collection re-raised Mongo's error,
+        // so unrelated methods failed with a generic message
+        await model.insertAsync({ email: "first@example.test" });
+        await model.updateAsync(
+          { email: "first@example.test" },
+          { $set: { email: "renamed@example.test" } },
+        );
+        return model.findOneAsync({ email: "renamed@example.test" });
+      });
+
+      assert.strictEqual(
+        model.indexErrors.length,
+        1,
+        "the conflict should be recorded exactly once",
+      );
+      const message = model.indexErrors[0]!.message;
+      assert.include(message, "email_1", "names the conflicting index");
+      assert.include(message, model.name, "names the collection");
+      assert.include(
+        message,
+        `db.${model.name}.dropIndex("email_1")`,
+        "spells out the remedy",
+      );
+
+      assert.strictEqual(logs.length, 1, "logged once, not once per write");
+      assert.include(logs[0]!, "dropIndex");
+
+      // The stale index is still enforcing uniqueness
+      await assert.isRejected(
+        model.insertAsync({ email: "renamed@example.test" }),
+        /duplicate key|E11000/,
+      );
+    });
+
+    it("honors an explicit index name", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_index_named_${Random.id()}`,
+        schema: z.object({ slug: nonEmptyString }),
+      });
+      testModels.add(model);
+
+      // Previously dropped by normalizeIndexOptions, so the auto-generated
+      // name won and there was no way to name an index
+      model.addIndex({ slug: 1 }, { name: "slug_lookup", unique: true });
+      await model.insertAsync({ slug: "one" });
+
+      assert.deepEqual(model.indexErrors, []);
+      const indexes = await model.collection.rawCollection().indexes();
+      assert.ok(
+        indexes.some((index: any) => index.name === "slug_lookup"),
+        "index should carry the requested name",
+      );
+    });
+
+    it("still fails writes when the index itself could not be built", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_index_unbuildable_${Random.id()}`,
+        schema: z.object({ email: nonEmptyString }),
+      });
+      testModels.add(model);
+
+      // Duplicates already in the collection: a unique index cannot be built,
+      // so the constraint the caller asked for is not in force
+      await model.insertAsync({ email: "dupe@example.test" });
+      await model.insertAsync({ email: "dupe@example.test" });
+
+      const { logs } = await captureLogs(async () => {
+        model.addIndex({ email: 1 }, { unique: true });
+        await assert.isRejected(
+          model.insertAsync({ email: "another@example.test" }),
+          /failed to create index "email_1"/,
+        );
+      });
+
+      assert.strictEqual(model.indexErrors.length, 1);
+      assert.include(model.indexErrors[0]!.message, model.name);
+      assert.strictEqual(logs.length, 1);
+    });
+  });
 });

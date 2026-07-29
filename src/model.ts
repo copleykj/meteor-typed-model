@@ -554,6 +554,7 @@ export function formatValidationError(error: unknown) {
 export type NormalizedIndexSpecification = readonly [string, IndexDirection][];
 
 const AllowedIndexOptions = [
+  "name",
   "unique",
   "sparse",
   "partialFilterExpression",
@@ -618,6 +619,42 @@ export function normalizeIndexSpecification(
   }
 }
 
+// MongoDB's auto-generated index name: each field and direction joined with
+// underscores ({orgId: 1, slug: -1} -> "orgId_1_slug_-1"). The name is what a
+// redefinition collides on, and what dropIndex() takes, so it's what a conflict
+// message has to quote.
+export function defaultIndexName(
+  index: NormalizedIndexSpecification,
+): string {
+  return index.map(([field, direction]) => `${field}_${direction}`).join("_");
+}
+
+// MongoDB refuses to redefine an existing index: same name with a different
+// spec is IndexKeySpecsConflict (86), the same key pattern under a different
+// name is IndexOptionsConflict (85). Meteor's Collection.createIndexAsync
+// catches the driver error and re-throws a Meteor.Error, which drops `code`
+// and `codeName`, so the message has to be matched as well.
+const IndexConflictCodes = [85, 86];
+const IndexConflictCodeNames = /IndexKeySpecsConflict|IndexOptionsConflict/i;
+const IndexConflictMessages =
+  /an existing index has the same name|equivalent index already exists|index already exists with a different name|index must have unique name|indexkeyspecsconflict|indexoptionsconflict/i;
+
+export function isIndexConflictError(error: any): boolean {
+  if (!error) {
+    return false;
+  }
+  if (typeof error.code === "number" && IndexConflictCodes.includes(error.code)) {
+    return true;
+  }
+  if (
+    typeof error.codeName === "string" &&
+    IndexConflictCodeNames.test(error.codeName)
+  ) {
+    return true;
+  }
+  return IndexConflictMessages.test(String(error.message ?? ""));
+}
+
 export function normalizeIndexOptions(
   options: CreateIndexesOptions,
 ): NormalizedIndexOptions {
@@ -657,6 +694,11 @@ class Model<
   collection: Mongo.Collection<z.output<this["schema"]>>;
 
   indexes: ModelIndexSpecification[] = [];
+
+  // Index creations that failed, in declaration order. Each is also logged
+  // when it happens; this is here so an app can assert on (or report) index
+  // misconfiguration without scraping the console.
+  indexErrors: Error[] = [];
 
   // Pending server-side index creations kicked off by addIndex(); awaited
   // by ensureIndexesCreated() at the start of every write.
@@ -1318,6 +1360,17 @@ class Model<
    * immediately (createIndexAsync is idempotent); write methods await any
    * pending creations so unique constraints are in force before the first
    * write. On the client this only records the specification.
+   *
+   * Failures are logged once, with the index name and the collection, and
+   * recorded on `model.indexErrors`. A *conflict* -- MongoDB refusing to
+   * redefine an index that already exists with a different definition -- is
+   * logged with the `dropIndex()` remedy and then allowed to pass: an index on
+   * those keys does exist, so the collection is usable, and failing every
+   * subsequent write with a generic error turns a deploy-time misconfiguration
+   * into an outage. Any other failure means the index the caller asked for is
+   * not in force (a unique constraint that couldn't be built, say), so it still
+   * rejects writes -- fail closed -- but now with a message that names the
+   * collection and the index.
    */
   addIndex(specification: IndexSpecification, options: IndexOptions = {}) {
     const normalizedIndex = normalizeIndexSpecification(specification);
@@ -1330,12 +1383,39 @@ class Model<
     });
 
     if (Meteor.isServer) {
-      const creation = this.collection.createIndexAsync(
-        Object.fromEntries(normalizedIndex),
-        Object.fromEntries(normalizedOptions),
-      );
-      // Surfaced by ensureIndexesCreated() on the first write; a bare
-      // rejection here would otherwise crash the process.
+      const indexName = options.name ?? defaultIndexName(normalizedIndex);
+      const creation = this.collection
+        .createIndexAsync(
+          Object.fromEntries(normalizedIndex),
+          Object.fromEntries(normalizedOptions),
+        )
+        .catch((e: any) => {
+          const conflict = isIndexConflictError(e);
+          const detail = e?.message ?? String(e);
+          const error = new Error(
+            conflict
+              ? `typed:model: index "${indexName}" on collection "${this.name}" ` +
+                "already exists with a different definition, so MongoDB refused " +
+                "to redefine it. The existing index stays in place and writes " +
+                "continue against it; the new definition has NOT been applied. " +
+                "To apply it, drop the stale index and restart:\n" +
+                `    db.${this.name}.dropIndex("${indexName}")\n` +
+                `Original error: ${detail}`
+              : `typed:model: failed to create index "${indexName}" on ` +
+                `collection "${this.name}": ${detail}`,
+          );
+          this.indexErrors.push(error);
+          // Surface it once, here, rather than only on whichever write happens
+          // to run first
+          console.error(error.message);
+          if (conflict) {
+            return;
+          }
+          // Re-raised by ensureIndexesCreated() on every write
+          throw error;
+        });
+      // A bare rejection would otherwise crash the process before any write
+      // gets to await it
       creation.catch(() => { /* surfaced via ensureIndexesCreated() */ });
       this.indexCreations.push(creation);
     }
