@@ -2,7 +2,7 @@ import { Meteor } from "meteor/meteor";
 import { Random } from "meteor/random";
 import { assert } from "chai";
 import { z } from "zod";
-import { Model } from "../../src/model";
+import { Model, isIndexConflictError, relaxSchema } from "../../src/model";
 import { CustomTypes, SchemaHelpers } from "../../exports";
 import type { AssertTypesEqual } from "../lib/AssertTypesEqual";
 
@@ -353,6 +353,8 @@ describe("2.2.0 regression fixes", function () {
       lazySub: z.lazy(() => sub()),
       // A transform chain (ZodPipe) around a subdocument
       piped: sub().transform((v) => v),
+      // z.preprocess() is a ZodPipe the other way round: the shape is on `out`
+      prepped: z.preprocess((v) => v, sub()),
       // Value-producing transform: must NOT materialize on an unrelated update
       stamped: sub().transform((v) => ({ ...v, seen: true })),
       status: z.enum(["draft", "published"]).catch("draft"),
@@ -374,6 +376,7 @@ describe("2.2.0 regression fixes", function () {
         requiredSub: { a: "a", b: "b" },
         lazySub: { a: "a", b: "b" },
         piped: { a: "a", b: "b" },
+        prepped: { a: "a", b: "b" },
         stamped: { a: "a", b: "b" },
         status: "draft",
         deep: { inner: { a: "a", b: "b" } },
@@ -400,6 +403,7 @@ describe("2.2.0 regression fixes", function () {
         "defaulted",
         "lazySub",
         "piped",
+        "prepped",
       ]) {
         await model.updateAsync(id, { $set: { [`${field}.a`]: "updated" } });
       }
@@ -416,6 +420,7 @@ describe("2.2.0 regression fixes", function () {
         "defaulted",
         "lazySub",
         "piped",
+        "prepped",
       ]) {
         assert.strictEqual(doc[field].a, "updated", `${field}.a`);
         assert.strictEqual(doc[field].b, "b", `${field}.b preserved`);
@@ -453,6 +458,7 @@ describe("2.2.0 regression fixes", function () {
         "defaulted",
         "lazySub",
         "piped",
+        "prepped",
         "deep",
       ]) {
         assert.deepEqual(after[field], before[field], field);
@@ -474,6 +480,218 @@ describe("2.2.0 regression fixes", function () {
       // nullable still accepts null
       await model.updateAsync(id, { $set: { nullableSub: null } });
       assert.isNull((await model.findOneAsync(id))?.nullableSub);
+    });
+  });
+
+  describe("upsert-inserts match inserts", function () {
+    // The relaxed schema is what builds $setOnInsert, so anything it fails to
+    // materialize is a field an upsert-created document silently lacks. zod's
+    // handleOptionalResult drops a value carrying the `fallback` flag that
+    // every transform sets, so a single stray .optional() in the relaxed chain
+    // is enough to lose a default -- with no validation error anywhere,
+    // because the schema still *accepts* the missing field.
+    const sub = () =>
+      z.object({ a: nonEmptyString.default("a"), b: nonEmptyString.optional() });
+
+    const cases: [string, () => z.ZodType][] = [
+      ["default", () => sub().default({ a: "a" })],
+      ["optional(default)", () => sub().default({ a: "a" }).optional()],
+      ["nullable(default)", () => sub().default({ a: "a" }).nullable()],
+      ["readonly(default)", () => sub().default({ a: "a" }).readonly()],
+      ["prefault", () => sub().prefault({})],
+      ["optional(prefault)", () => sub().prefault({}).optional()],
+      ["nullable(prefault)", () => sub().prefault({}).nullable()],
+      ["catch(enum)", () => z.enum(["draft", "published"]).catch("draft")],
+      ["catch(object)", () => sub().catch({ a: "caught" })],
+      ["lazy(default)", () => z.lazy(() => nonEmptyString.default("lazy"))],
+      ["scalar default", () => nonEmptyString.default("scalar")],
+    ];
+
+    it("materializes the same wrapped defaults insertAsync does", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      // Collected rather than asserted per case, so one run reports every
+      // wrapper that lost its default instead of stopping at the first
+      const mismatches: string[] = [];
+
+      for (const [label, makeField] of cases) {
+        // `any`: the field schema varies per case, so there is no single
+        // static input type to write here
+        const model: any = new Model({
+          name: `test_upsert_parity_${Random.id()}`,
+          schema: z.object({ key: nonEmptyString, field: makeField() }),
+        });
+        testModels.add(model);
+
+        const insertedId = await model.insertAsync({ key: "inserted" });
+        const inserted: any = await model.findOneAsync(insertedId);
+
+        const { insertedId: upsertedId } = await model.upsertAsync(
+          { key: "upserted" },
+          { $set: { key: "upserted" } },
+        );
+        assert.ok(upsertedId, `${label}: upsert should have inserted`);
+        const upserted: any = await model.findOneAsync(upsertedId!);
+
+        if (
+          JSON.stringify(upserted.field) !== JSON.stringify(inserted.field)
+        ) {
+          mismatches.push(
+            `${label}: insert produced ${JSON.stringify(
+              inserted.field,
+            )}, upsert-insert produced ${JSON.stringify(upserted.field)}`,
+          );
+        }
+      }
+
+      assert.deepEqual(
+        mismatches,
+        [],
+        "upsert-inserts must produce the same document as inserts",
+      );
+    });
+
+    it("still leaves those fields alone on a plain update", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_upsert_parity_update_${Random.id()}`,
+        schema: z.object({
+          key: nonEmptyString,
+          status: z.enum(["draft", "published"]).catch("draft"),
+          settings: z
+            .object({ theme: nonEmptyString.optional() })
+            .prefault({}),
+        }),
+      });
+      testModels.add(model);
+
+      const id = await model.insertAsync({ key: "k", status: "published" });
+      await model.updateAsync(id, { $set: { "settings.theme": "dark" } });
+      await model.updateAsync(id, { $set: { key: "k2" } });
+
+      const doc = await model.findOneAsync(id);
+      assert.strictEqual(doc?.status, "published");
+      assert.strictEqual(doc?.settings.theme, "dark");
+    });
+  });
+
+  describe("relaxation robustness", function () {
+    it("relaxes recursive schemas without blowing the stack", function () {
+      // zod 4's recommended recursion idiom. Relaxing the wrapper types
+      // recurses where it used to bottom out, so relaxation has to notice it
+      // has re-entered the same schema.
+      const Node: any = z.object({
+        label: nonEmptyString,
+        get child() {
+          return Node.optional();
+        },
+      });
+
+      const relaxed = relaxSchema(Node);
+      const parsed = relaxed.safeParse({
+        label: "root",
+        child: { label: "child" },
+      });
+      assert.isTrue(parsed.success);
+
+      // Same for the z.lazy() form
+      const Lazy: any = z.lazy(() =>
+        z.object({ label: nonEmptyString, child: Lazy.optional() }),
+      );
+      assert.isTrue(relaxSchema(Lazy).safeParse({ label: "root" }).success);
+    });
+
+    it("keeps running a transform that threw while being probed", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      // A transform that only works inside an operation, like one calling
+      // Meteor.userId(). relaxSchema probes with undefined at construction
+      // time, outside any operation, so the probe throws.
+      let inOperation = false;
+      let stamps = 0;
+      const stamp = () => {
+        if (!inOperation) throw new Error("no operation context");
+        stamps += 1;
+        return `stamp-${stamps}`;
+      };
+
+      const warnings: string[] = [];
+      const originalWarn = console.warn;
+      console.warn = (...args: any[]) => {
+        warnings.push(args.map((a) => String(a)).join(" "));
+      };
+      let model: any;
+      try {
+        model = new Model({
+          name: `test_probe_throws_${Random.id()}`,
+          schema: z.object({
+            title: nonEmptyString,
+            mark: nonEmptyString.optional().transform((v) => v ?? stamp()),
+          }),
+        });
+      } finally {
+        console.warn = originalWarn;
+      }
+      testModels.add(model);
+
+      assert.isTrue(
+        warnings.some((line) => line.includes("typed:model:")),
+        "a probe that throws must be reported, not swallowed",
+      );
+
+      inOperation = true;
+      const id = await model.insertAsync({ title: "first" });
+      assert.strictEqual((await model.findOneAsync(id))?.mark, "stamp-1");
+
+      // Previously: the throwing probe was classified as "rejects undefined",
+      // the relaxed chain skipped the transform, and the field was never
+      // populated again -- silently.
+      await model.updateAsync(id, { $set: { title: "second" } });
+      assert.strictEqual((await model.findOneAsync(id))?.mark, "stamp-2");
+    });
+  });
+
+  describe("$setOnInsert de-confliction", function () {
+    it("keeps keys that merely share a prefix with a $set path", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_setoninsert_prefix_${Random.id()}`,
+        schema: z.object({
+          slug: nonEmptyString,
+          cfp: z.object({ paused: z.boolean().optional() }).optional(),
+          cfpNotes: nonEmptyString.optional(),
+        }),
+      });
+      testModels.add(model);
+
+      // "cfpNotes" is a sibling of "cfp", not a descendant: the overlap rule
+      // is segment-based, so it must survive
+      const { insertedId } = await model.upsertAsync(
+        { slug: "conf" },
+        {
+          $set: { slug: "conf", "cfp.paused": true },
+          $setOnInsert: { cfpNotes: "kept" },
+        },
+      );
+      assert.ok(insertedId);
+
+      const doc = await model.findOneAsync(insertedId!);
+      assert.strictEqual(doc?.cfpNotes, "kept");
+      assert.isTrue(doc?.cfp?.paused);
     });
   });
 
@@ -500,38 +718,75 @@ describe("2.2.0 regression fixes", function () {
       }
     }
 
-    it("surfaces a conflicting index once and keeps writes working", async function () {
+    it("recognizes MongoDB's conflict errors, including through Meteor's wrapper", function () {
+      // Meteor's Collection.createIndexAsync re-throws a Meteor.Error, which
+      // drops code/codeName -- so on the normal path only the message is left
+      // to go on, and a phrasing change would silently flip fail-closed to
+      // fail-open. Pin both paths.
+      assert.isTrue(isIndexConflictError({ code: 85 }));
+      assert.isTrue(isIndexConflictError({ code: 86 }));
+      assert.isTrue(
+        isIndexConflictError({ codeName: "IndexKeySpecsConflict" }),
+      );
+      assert.isTrue(
+        isIndexConflictError({ codeName: "IndexOptionsConflict" }),
+      );
+      assert.isTrue(
+        isIndexConflictError({
+          message:
+            'An error occurred when creating an index for collection "events: ' +
+            "An existing index has the same name as the requested index. When " +
+            "index names are not specified, they are auto generated and can " +
+            "cause conflicts. Please refer to our documentation. Requested " +
+            "index: { key: { slug: 1 }, name: \"slug_1\", unique: true }, " +
+            'existing index: { key: { slug: 1 }, name: "slug_1" }',
+        }),
+      );
+      assert.isTrue(
+        isIndexConflictError({
+          message:
+            "An equivalent index already exists with the same name but " +
+            "different options.",
+        }),
+      );
+      assert.isTrue(
+        isIndexConflictError({
+          message: "Index already exists with a different name: legacy_email",
+        }),
+      );
+
+      assert.isFalse(isIndexConflictError(undefined));
+      assert.isFalse(
+        isIndexConflictError({ code: 11000, message: "E11000 duplicate key" }),
+      );
+    });
+
+    it("swallows a conflict only when the existing index enforces the same constraints", async function () {
       if (Meteor.isClient) {
         this.skip();
         return;
       }
 
       const model = new Model({
-        name: `test_index_conflict_${Random.id()}`,
+        name: `test_index_equivalent_${Random.id()}`,
         schema: z.object({ email: nonEmptyString }),
       });
       testModels.add(model);
 
-      // Stale index, as an earlier deploy would have left it
+      // Same keys, same constraint, different name: cosmetic
       await model.collection
         .rawCollection()
-        .createIndex({ email: 1 }, { unique: true });
+        .createIndex({ email: 1 }, { unique: true, name: "legacy_email" });
 
       const { logs } = await captureLogs(async () => {
-        // Same keys, different options -> IndexKeySpecsConflict
-        model.addIndex(
-          { email: 1 },
-          { unique: true, partialFilterExpression: { email: { $exists: true } } },
-        );
-
+        model.addIndex({ email: 1 }, { unique: true });
         // Previously: every write on the collection re-raised Mongo's error,
         // so unrelated methods failed with a generic message
         await model.insertAsync({ email: "first@example.test" });
-        await model.updateAsync(
+        return model.updateAsync(
           { email: "first@example.test" },
           { $set: { email: "renamed@example.test" } },
         );
-        return model.findOneAsync({ email: "renamed@example.test" });
       });
 
       assert.strictEqual(
@@ -542,6 +797,7 @@ describe("2.2.0 regression fixes", function () {
       const message = model.indexErrors[0]!.message;
       assert.include(message, "email_1", "names the conflicting index");
       assert.include(message, model.name, "names the collection");
+      assert.include(message, "enforces the same constraints");
       assert.include(
         message,
         `db.${model.name}.dropIndex("email_1")`,
@@ -549,13 +805,73 @@ describe("2.2.0 regression fixes", function () {
       );
 
       assert.strictEqual(logs.length, 1, "logged once, not once per write");
-      assert.include(logs[0]!, "dropIndex");
 
-      // The stale index is still enforcing uniqueness
+      // ...and uniqueness is genuinely still enforced
       await assert.isRejected(
         model.insertAsync({ email: "renamed@example.test" }),
         /duplicate key|E11000/,
       );
+    });
+
+    it("fails closed when the existing index does not enforce a declared unique constraint", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_index_lost_unique_${Random.id()}`,
+        schema: z.object({ email: nonEmptyString }),
+      });
+      testModels.add(model);
+
+      // An earlier deploy created this index without `unique`
+      await model.collection.rawCollection().createIndex({ email: 1 });
+
+      await captureLogs(async () => {
+        model.addIndex({ email: 1 }, { unique: true });
+        // Continuing here would leave the uniqueness constraint silently
+        // unenforced in production -- worse than a loud failure
+        await assert.isRejected(
+          model.insertAsync({ email: "first@example.test" }),
+          /DIFFERENT constraints/,
+        );
+      });
+
+      assert.strictEqual(model.indexErrors.length, 1);
+      const message = model.indexErrors[0]!.message;
+      assert.include(message, "is NOT in force");
+      assert.include(message, `db.${model.name}.dropIndex("email_1")`);
+    });
+
+    it("fails closed when a declared partial filter is missing from the existing index", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_index_lost_partial_${Random.id()}`,
+        schema: z.object({ email: nonEmptyString }),
+      });
+      testModels.add(model);
+
+      await model.collection
+        .rawCollection()
+        .createIndex({ email: 1 }, { unique: true });
+
+      await captureLogs(async () => {
+        model.addIndex(
+          { email: 1 },
+          { unique: true, partialFilterExpression: { email: { $exists: true } } },
+        );
+        await assert.isRejected(
+          model.insertAsync({ email: "first@example.test" }),
+          /DIFFERENT constraints/,
+        );
+      });
+
+      assert.strictEqual(model.indexErrors.length, 1);
     });
 
     it("honors an explicit index name", async function () {

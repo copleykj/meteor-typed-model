@@ -83,7 +83,45 @@ function defOf(schema: z.core.$ZodType): AnyDef {
 //
 // It's OK if any of these would accept _more_ than Mongo would accept, so long
 // as they accept _at least_ what Mongo would accept.
+// Schemas currently being relaxed, keyed by identity. A recursive schema --
+// zod 4's getter idiom (`get child() { return Node.optional() }`) as much as
+// z.lazy() -- reaches itself again partway through relaxation, and the wrapper
+// cases below recurse where they used to bottom out, so relaxation has to
+// notice the cycle or it blows the stack.
+const relaxationsInProgress = new WeakMap<
+  z.core.$ZodType,
+  { result?: z.ZodType }
+>();
+
 export function relaxSchema(schema: z.ZodType): z.ZodType {
+  const pending = relaxationsInProgress.get(schema);
+  if (pending) {
+    // Already relaxing this schema higher up the stack: hand back a lazy
+    // reference to the result it will produce, which closes the cycle without
+    // recursing (z.lazy defers to parse time, by which point it is set).
+    return z.lazy(() => {
+      if (!pending.result) {
+        throw new Error(
+          "typed:model: recursive schema relaxation did not resolve",
+        );
+      }
+      return pending.result;
+    });
+  }
+  const entry: { result?: z.ZodType } = {};
+  relaxationsInProgress.set(schema, entry);
+  try {
+    const relaxed = relaxSchemaInner(schema);
+    entry.result = relaxed;
+    return relaxed;
+  } finally {
+    // Not a cache: only the in-progress cycle needs the entry, and the lazy
+    // above closes over it rather than looking it up again
+    relaxationsInProgress.delete(schema);
+  }
+}
+
+function relaxSchemaInner(schema: z.ZodType): z.ZodType {
   const def = defOf(schema);
   switch (def.type) {
     case "object": {
@@ -193,35 +231,58 @@ export function relaxSchema(schema: z.ZodType): z.ZodType {
     // .optional(). Either way the strict inner object survived, so a dotted
     // $set into a wrapped subdocument ({"foo.a": "x"}) was parsed against the
     // full object schema and rejected for the keys the modifier didn't carry.
+    //
+    // None of them re-wraps the relaxed inner in .optional(). Every branch of
+    // this function already returns something that accepts undefined, so it
+    // would be redundant for acceptance -- and it is actively harmful for
+    // materialization: zod's handleOptionalResult (v4/core/schemas.js) DISCARDS
+    // a value whose payload carries `fallback`, and $ZodTransform sets that
+    // flag unconditionally. Since a relaxed `default` is a transform, an extra
+    // ZodOptional anywhere above it silently dropped the default from
+    // $setOnInsert, so an upsert-insert created documents missing fields that
+    // insertAsync fills in.
+    // `nonoptional` is relaxed away entirely: updates carry a subset of the
+    // document, so a value that is required in the stored document may
+    // legitimately be absent from a modifier. `readonly` is not re-applied
+    // either -- relaxed schemas only ever parse update modifiers, and
+    // re-freezing the parsed $set values on the way to Mongo buys nothing.
     case "optional":
-      return relaxSchema(def.innerType as z.ZodType).optional();
-    // Updates carry a subset of the document, so a value that is required in
-    // the stored document may legitimately be absent from a modifier
     case "nonoptional":
-      return relaxSchema(def.innerType as z.ZodType).optional();
+    case "readonly":
+      return relaxSchema(def.innerType as z.ZodType);
     // Covers .nullish() too: zod 4 builds it as optional(nullable(T))
     case "nullable":
-      return relaxSchema(def.innerType as z.ZodType).nullable().optional();
-    // Not re-wrapped in .readonly(): relaxed schemas exist only to parse
-    // update modifiers, and re-applying it would freeze the parsed $set values
-    // on the way to Mongo for no benefit
-    case "readonly":
-      return relaxSchema(def.innerType as z.ZodType).optional();
-    // The relaxed inner accepts undefined, so an absent key no longer trips
-    // the catch. Left unrelaxed it did trip, materializing catchValue into the
-    // parsed $set and overwriting the stored field on every unrelated update
-    // -- the same data-loss bug as prefault above.
-    case "catch":
-      return (relaxSchema(def.innerType as z.ZodType) as z.ZodType).catch(
-        def.catchValue as any,
-      );
+      return relaxSchema(def.innerType as z.ZodType).nullable();
+    case "catch": {
+      // The relaxed inner accepts undefined, so an absent key no longer trips
+      // the catch. Left unrelaxed it did trip, materializing catchValue into
+      // the parsed $set and overwriting the stored field on every unrelated
+      // update -- the same data-loss bug as prefault above.
+      const relaxedInner = relaxSchema(def.innerType as z.ZodType);
+      return (relaxedInner as z.ZodType)
+        .catch(def.catchValue as any)
+        .transform((v: unknown) => {
+          if (v !== undefined) return v;
+          if (
+            IsInsert.getOrNullIfOutsideFiber() ||
+            IsUpsert.getOrNullIfOutsideFiber()
+          ) {
+            // …but an insert or upsert-insert must still get the catch value,
+            // as a strict insert would. Parse it out of the original schema so
+            // zod builds it with a real catch context rather than a synthetic
+            // one -- a catchValue callback may read ctx.error.issues.
+            return materializeFromStrict(schema);
+          }
+          return undefined;
+        });
+    }
     case "lazy": {
       // Relax on first parse, not now: the getter may close over a schema that
       // is still being defined (recursive schemas), and relaxing eagerly would
       // recurse forever. Memoized so repeated parses don't rebuild it.
       let relaxed: z.ZodType | undefined;
       const getter = def.getter as () => z.ZodType;
-      return z.lazy(() => (relaxed ??= relaxSchema(getter()))).optional();
+      return z.lazy(() => (relaxed ??= relaxSchema(getter())));
     }
     case "pipe": {
       // A .transform() chain is a ZodPipe whose `in` is the schema and whose
@@ -237,11 +298,19 @@ export function relaxSchema(schema: z.ZodType): z.ZodType {
       if ("transform" in def && def.transform) {
         return schema;
       }
+      // z.preprocess(fn, schema) is also a ZodPipe, but the other way round:
+      // `in` is the preprocessing transform and the data shape is on `out`.
+      // Relaxing `in` there would leave the strict schema in place, and
+      // unwrapSchemaForTraversal follows `out` for these, so a dotted $set
+      // would resolve to a strict field schema and fail confusingly.
+      if (defOf(def.in as z.ZodType).type === "transform") {
+        return z.pipe(def.in as z.ZodType, relaxSchema(def.out as z.ZodType));
+      }
       const relaxedIn = relaxSchema(def.in as z.ZodType);
-      // The auto-managed custom types (updatedTimestamp, updatedUser) are
-      // transform chains whose input already accepts undefined, and they do
-      // their work precisely when the incoming value is undefined -- so their
-      // relaxed form must keep feeding undefined through the transform.
+      // Chains that parse undefined without complaint reach their transform
+      // with it, and the auto-managed custom types (updatedTimestamp,
+      // updatedUser) do their work precisely then -- so their relaxed form
+      // must keep feeding undefined through the transform.
       if (acceptsUndefined(schema)) {
         return z.pipe(relaxedIn, def.out as z.ZodType);
       }
@@ -262,15 +331,60 @@ export function relaxSchema(schema: z.ZodType): z.ZodType {
   }
 }
 
-// Whether a schema parses `undefined` successfully. safeParse throws rather
-// than returning a result for schemas that can only be parsed asynchronously
-// (z.promise, async refinements); treat those as not accepting undefined so
-// relaxation wraps them in .optional() instead of crashing.
+// zod throws this (rather than returning a result) when a schema can only be
+// parsed asynchronously -- z.promise, async refinements, async transforms.
+function isAsyncParseError(error: any): boolean {
+  return (
+    error?.constructor?.name === "$ZodAsyncError" ||
+    /synchronous parse/i.test(String(error?.message ?? ""))
+  );
+}
+
+// Parse `undefined` out of a schema for the insert/upsert path, ignoring a
+// schema that can't produce a value synchronously.
+function materializeFromStrict(schema: z.ZodType): unknown {
+  try {
+    const result = schema.safeParse(undefined);
+    return result.success ? result.data : undefined;
+  } catch (e) {
+    return undefined;
+  }
+}
+
+// Whether a schema parses `undefined` successfully. The probe runs once, at
+// Model construction, outside any operation context -- so it has to
+// distinguish "parsed, with issues" from "threw", or a schema whose own code
+// throws under probe conditions gets misclassified forever.
 function acceptsUndefined(schema: z.ZodType): boolean {
   try {
     return schema.safeParse(undefined).success;
   } catch (e) {
-    return false;
+    if (isAsyncParseError(e)) {
+      // Can't be probed synchronously. Classify it as rejecting undefined,
+      // which keeps absent values away from the schema entirely.
+      console.warn(
+        "typed:model: a schema can only be parsed asynchronously, so " +
+        "relaxation could not determine whether it accepts undefined; " +
+        "treating it as if it does not. Async refinements and transforms on " +
+        "fields are best avoided in a Model schema.",
+      );
+      return false;
+    }
+    // The probe reached the schema's own code -- meaning it *does* process
+    // undefined -- and that code threw. A transform calling Meteor.userId()
+    // at server startup does exactly this. Classify it as accepting
+    // undefined: the transform then keeps running on updates, where the
+    // context it wants exists. Treating it as rejecting undefined would
+    // silently skip it forever, which is how such a field ends up never
+    // being populated at all.
+    console.warn(
+      "typed:model: a schema threw while being probed with undefined during " +
+      `relaxation: ${(e as any)?.message ?? String(e)}. Treating it as ` +
+      "accepting undefined so its transform still runs on updates. If the " +
+      "transform depends on an operation context (Meteor.userId(), say), " +
+      "guard it -- see CustomTypes.updatedUser.",
+    );
+    return true;
   }
 }
 
@@ -638,6 +752,26 @@ const IndexConflictCodes = [85, 86];
 const IndexConflictCodeNames = /IndexKeySpecsConflict|IndexOptionsConflict/i;
 const IndexConflictMessages =
   /an existing index has the same name|equivalent index already exists|index already exists with a different name|index must have unique name|indexkeyspecsconflict|indexoptionsconflict/i;
+
+// Options whose value decides what the index actually enforces. If any of them
+// differs from the index MongoDB already has, the index the caller declared is
+// NOT in force, however healthy the collection looks -- a `unique` declaration
+// landing on a non-unique index is silent constraint loss.
+const ConstraintIndexOptions = [
+  "unique",
+  "sparse",
+  "partialFilterExpression",
+  "expireAfterSeconds",
+] as const;
+
+// `unique: false` and an absent `unique` mean the same thing to MongoDB, which
+// omits falsey flags from listIndexes output
+function normalizeIndexOptionValue(value: unknown): string | undefined {
+  if (value === undefined || value === false) {
+    return undefined;
+  }
+  return JSON.stringify(value);
+}
 
 export function isIndexConflictError(error: any): boolean {
   if (!error) {
@@ -1362,15 +1496,19 @@ class Model<
    * write. On the client this only records the specification.
    *
    * Failures are logged once, with the index name and the collection, and
-   * recorded on `model.indexErrors`. A *conflict* -- MongoDB refusing to
-   * redefine an index that already exists with a different definition -- is
-   * logged with the `dropIndex()` remedy and then allowed to pass: an index on
-   * those keys does exist, so the collection is usable, and failing every
-   * subsequent write with a generic error turns a deploy-time misconfiguration
-   * into an outage. Any other failure means the index the caller asked for is
-   * not in force (a unique constraint that couldn't be built, say), so it still
-   * rejects writes -- fail closed -- but now with a message that names the
-   * collection and the index.
+   * recorded on `model.indexErrors`.
+   *
+   * When MongoDB refuses to redefine an index that already exists, what the
+   * existing index enforces decides what happens next. If it matches on every
+   * constraint-bearing option (`unique`, `sparse`, `partialFilterExpression`,
+   * `expireAfterSeconds`), the difference is cosmetic -- a name, say -- so the
+   * conflict is logged and writes continue. If any of them differs, the index
+   * the caller declared is NOT in force: a `unique` declaration landing on a
+   * non-unique index would mean the constraint is silently unenforced forever,
+   * which is worse than a loud failure, so writes keep rejecting with the
+   * `dropIndex()` remedy in the message. Every other creation failure (a
+   * unique index that can't be built over existing duplicates, say) fails
+   * closed the same way.
    */
   addIndex(specification: IndexSpecification, options: IndexOptions = {}) {
     const normalizedIndex = normalizeIndexSpecification(specification);
@@ -1389,16 +1527,29 @@ class Model<
           Object.fromEntries(normalizedIndex),
           Object.fromEntries(normalizedOptions),
         )
-        .catch((e: any) => {
-          const conflict = isIndexConflictError(e);
+        .catch(async (e: any) => {
           const detail = e?.message ?? String(e);
+          // A conflict is only harmless if the index already in place enforces
+          // what was asked for; anything else leaves the declaration unapplied
+          const equivalent =
+            isIndexConflictError(e) &&
+            (await this.existingIndexEnforces(normalizedIndex, options, indexName));
           const error = new Error(
-            conflict
+            equivalent
               ? `typed:model: index "${indexName}" on collection "${this.name}" ` +
-                "already exists with a different definition, so MongoDB refused " +
-                "to redefine it. The existing index stays in place and writes " +
-                "continue against it; the new definition has NOT been applied. " +
-                "To apply it, drop the stale index and restart:\n" +
+                "already exists under a different name or definition, but it " +
+                "enforces the same constraints, so MongoDB's refusal to " +
+                "redefine it is harmless and writes will continue. To silence " +
+                "this, drop the existing index and restart:\n" +
+                `    db.${this.name}.dropIndex("${indexName}")\n` +
+                `Original error: ${detail}`
+              : isIndexConflictError(e)
+              ? `typed:model: index "${indexName}" on collection "${this.name}" ` +
+                "already exists with DIFFERENT constraints (unique, sparse, " +
+                "partialFilterExpression or expireAfterSeconds), so MongoDB " +
+                "refused to redefine it and the index you declared is NOT in " +
+                "force. Writes will keep failing until you drop the stale " +
+                "index and restart:\n" +
                 `    db.${this.name}.dropIndex("${indexName}")\n` +
                 `Original error: ${detail}`
               : `typed:model: failed to create index "${indexName}" on ` +
@@ -1408,7 +1559,7 @@ class Model<
           // Surface it once, here, rather than only on whichever write happens
           // to run first
           console.error(error.message);
-          if (conflict) {
+          if (equivalent) {
             return;
           }
           // Re-raised by ensureIndexesCreated() on every write
@@ -1419,6 +1570,45 @@ class Model<
       creation.catch(() => { /* surfaced via ensureIndexesCreated() */ });
       this.indexCreations.push(creation);
     }
+  }
+
+  /**
+   * Whether the index MongoDB already has enforces what addIndex() asked for.
+   * Only the constraint-bearing options are compared: a name or key-order
+   * difference changes nothing about what is enforced, while a differing
+   * `unique`/`sparse`/`partialFilterExpression`/`expireAfterSeconds` means the
+   * declared index is not in force. Anything that prevents the comparison
+   * (no such collection, no raw driver) answers "no", so the caller fails
+   * closed.
+   */
+  private async existingIndexEnforces(
+    index: NormalizedIndexSpecification,
+    options: IndexOptions,
+    indexName: string,
+  ): Promise<boolean> {
+    let existingIndexes: any[];
+    try {
+      existingIndexes = await this.collection.rawCollection().indexes();
+    } catch (e) {
+      return false;
+    }
+
+    const keyPattern = JSON.stringify(Object.fromEntries(index));
+    const existing =
+      existingIndexes.find((candidate) => candidate?.name === indexName) ??
+      existingIndexes.find(
+        (candidate) => JSON.stringify(candidate?.key) === keyPattern,
+      );
+    // Same name but different keys: whatever is there, it isn't this index
+    if (!existing || JSON.stringify(existing.key) !== keyPattern) {
+      return false;
+    }
+
+    return ConstraintIndexOptions.every(
+      (option) =>
+        normalizeIndexOptionValue((options as Record<string, unknown>)[option]) ===
+        normalizeIndexOptionValue(existing[option]),
+    );
   }
 
   /**
