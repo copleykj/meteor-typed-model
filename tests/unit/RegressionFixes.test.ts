@@ -311,5 +311,169 @@ describe("2.2.0 regression fixes", function () {
       assert.deepEqual(upserted?.cfp, { paused: false });
     });
 
+    it("accepts a dotted $set through a prefault subdocument", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_prefault_dotted_${Random.id()}`,
+        schema: EventSchema,
+      });
+      testModels.add(model);
+
+      const id = await model.insertAsync({ title: "Dotted" });
+      await model.updateAsync(id, { $set: { "cfp.paused": true } });
+      // Two levels deep: previously threw "Unable to traverse schema type
+      // pipe" because a relaxed prefault/default is a ZodPipe
+      await model.updateAsync(id, { $set: { "cfp.window.start": opensAt } });
+
+      const doc = await model.findOneAsync(id);
+      assert.isTrue(doc?.cfp.paused);
+      assert.deepEqual(doc?.cfp.window?.start, opensAt);
+      assert.strictEqual(doc?.title, "Dotted");
+    });
+  });
+
+  describe("relaxSchema recurses through wrapper types", function () {
+    // One field per wrapper type the default branch used to swallow. Each
+    // wraps the same two-key subdocument so a dotted $set into it produces a
+    // partial document that a strict inner object would reject.
+    const sub = () => z.object({ a: nonEmptyString, b: nonEmptyString });
+
+    const WrappedSchema = z.object({
+      name: nonEmptyString,
+      opt: sub().optional(),
+      nullableSub: sub().nullable(),
+      nullishSub: sub().nullish(),
+      readonlySub: sub().readonly(),
+      requiredSub: sub().optional().nonoptional(),
+      defaulted: sub().default({ a: "a", b: "b" }),
+      lazySub: z.lazy(() => sub()),
+      // A transform chain (ZodPipe) around a subdocument
+      piped: sub().transform((v) => v),
+      // Value-producing transform: must NOT materialize on an unrelated update
+      stamped: sub().transform((v) => ({ ...v, seen: true })),
+      status: z.enum(["draft", "published"]).catch("draft"),
+      deep: z.object({ inner: sub() }).optional(),
+    });
+
+    async function seed() {
+      const model = new Model({
+        name: `test_wrappers_${Random.id()}`,
+        schema: WrappedSchema,
+      });
+      testModels.add(model);
+      const id = await model.insertAsync({
+        name: "wrapped",
+        opt: { a: "a", b: "b" },
+        nullableSub: { a: "a", b: "b" },
+        nullishSub: { a: "a", b: "b" },
+        readonlySub: { a: "a", b: "b" },
+        requiredSub: { a: "a", b: "b" },
+        lazySub: { a: "a", b: "b" },
+        piped: { a: "a", b: "b" },
+        stamped: { a: "a", b: "b" },
+        status: "draft",
+        deep: { inner: { a: "a", b: "b" } },
+      });
+      return { model, id };
+    }
+
+    it("accepts a dotted $set into each wrapped subdocument", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const { model, id } = await seed();
+
+      // Every one of these previously rejected: the relaxed schema still held
+      // the strict inner object, which requires both `a` and `b`.
+      for (const field of [
+        "opt",
+        "nullableSub",
+        "nullishSub",
+        "readonlySub",
+        "requiredSub",
+        "defaulted",
+        "lazySub",
+        "piped",
+      ]) {
+        await model.updateAsync(id, { $set: { [`${field}.a`]: "updated" } });
+      }
+      // Two levels deep, through an optional wrapper
+      await model.updateAsync(id, { $set: { "deep.inner.a": "updated" } });
+
+      const doc: any = await model.findOneAsync(id);
+      for (const field of [
+        "opt",
+        "nullableSub",
+        "nullishSub",
+        "readonlySub",
+        "requiredSub",
+        "defaulted",
+        "lazySub",
+        "piped",
+      ]) {
+        assert.strictEqual(doc[field].a, "updated", `${field}.a`);
+        assert.strictEqual(doc[field].b, "b", `${field}.b preserved`);
+      }
+      assert.strictEqual(doc.deep.inner.a, "updated");
+      assert.strictEqual(doc.deep.inner.b, "b");
+    });
+
+    it("leaves wrapped fields untouched on an unrelated update", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const { model, id } = await seed();
+      await model.updateAsync(id, { $set: { status: "published" } });
+      const before: any = await model.findOneAsync(id);
+
+      await model.updateAsync(id, { $set: { name: "renamed" } });
+      const after: any = await model.findOneAsync(id);
+
+      assert.strictEqual(after.name, "renamed");
+      // `catch` had exactly the prefault bug: an absent key tripped the catch,
+      // which materialized "draft" into $set and reset the stored status.
+      assert.strictEqual(after.status, "published");
+      // A transform that builds a value out of undefined must not ride along
+      // in $set either.
+      assert.deepEqual(after.stamped, before.stamped);
+      for (const field of [
+        "opt",
+        "nullableSub",
+        "nullishSub",
+        "readonlySub",
+        "requiredSub",
+        "defaulted",
+        "lazySub",
+        "piped",
+        "deep",
+      ]) {
+        assert.deepEqual(after[field], before[field], field);
+      }
+    });
+
+    it("still applies catch and nullable semantics on writes", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const { model, id } = await seed();
+
+      // catch still swallows an invalid *provided* value
+      await model.updateAsync(id, { $set: { status: "nonsense" as any } });
+      assert.strictEqual((await model.findOneAsync(id))?.status, "draft");
+
+      // nullable still accepts null
+      await model.updateAsync(id, { $set: { nullableSub: null } });
+      assert.isNull((await model.findOneAsync(id))?.nullableSub);
+    });
   });
 });

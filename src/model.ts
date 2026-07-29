@@ -186,8 +186,128 @@ export function relaxSchema(schema: z.ZodType): z.ZodType {
         return undefined;
       }, relaxedInner);
     }
+    // Wrapper types below. Every one of them keeps the data shape on an inner
+    // schema, and every one of them used to fall through to the default branch
+    // -- which returns the schema *unrelaxed* whenever it accepts `undefined`
+    // (true for optional/nullish/catch) and otherwise just wraps it in
+    // .optional(). Either way the strict inner object survived, so a dotted
+    // $set into a wrapped subdocument ({"foo.a": "x"}) was parsed against the
+    // full object schema and rejected for the keys the modifier didn't carry.
+    case "optional":
+      return relaxSchema(def.innerType as z.ZodType).optional();
+    // Updates carry a subset of the document, so a value that is required in
+    // the stored document may legitimately be absent from a modifier
+    case "nonoptional":
+      return relaxSchema(def.innerType as z.ZodType).optional();
+    // Covers .nullish() too: zod 4 builds it as optional(nullable(T))
+    case "nullable":
+      return relaxSchema(def.innerType as z.ZodType).nullable().optional();
+    // Not re-wrapped in .readonly(): relaxed schemas exist only to parse
+    // update modifiers, and re-applying it would freeze the parsed $set values
+    // on the way to Mongo for no benefit
+    case "readonly":
+      return relaxSchema(def.innerType as z.ZodType).optional();
+    // The relaxed inner accepts undefined, so an absent key no longer trips
+    // the catch. Left unrelaxed it did trip, materializing catchValue into the
+    // parsed $set and overwriting the stored field on every unrelated update
+    // -- the same data-loss bug as prefault above.
+    case "catch":
+      return (relaxSchema(def.innerType as z.ZodType) as z.ZodType).catch(
+        def.catchValue as any,
+      );
+    case "lazy": {
+      // Relax on first parse, not now: the getter may close over a schema that
+      // is still being defined (recursive schemas), and relaxing eagerly would
+      // recurse forever. Memoized so repeated parses don't rebuild it.
+      let relaxed: z.ZodType | undefined;
+      const getter = def.getter as () => z.ZodType;
+      return z.lazy(() => (relaxed ??= relaxSchema(getter()))).optional();
+    }
+    case "pipe": {
+      // A .transform() chain is a ZodPipe whose `in` is the schema and whose
+      // `out` is the transform. Relax the input side and keep the transform.
+      //
+      // Two things this must not do:
+      // - wrap the result in .optional(): that would short-circuit the
+      //   transform for absent keys, and the auto-managed custom types
+      //   (updatedTimestamp, updatedUser) do their work precisely when the
+      //   incoming value is undefined.
+      // - rebuild a codec: its def also carries transform/reverseTransform,
+      //   which z.pipe() would drop, silently losing the encode direction.
+      if ("transform" in def && def.transform) {
+        return schema;
+      }
+      const relaxedIn = relaxSchema(def.in as z.ZodType);
+      // The auto-managed custom types (updatedTimestamp, updatedUser) are
+      // transform chains whose input already accepts undefined, and they do
+      // their work precisely when the incoming value is undefined -- so their
+      // relaxed form must keep feeding undefined through the transform.
+      if (acceptsUndefined(schema)) {
+        return z.pipe(relaxedIn, def.out as z.ZodType);
+      }
+      // Everything else: the transform was never written to run on an absent
+      // value, and a transform that builds a value out of undefined would ride
+      // along in every $set. Relaxing the input side alone isn't enough to keep
+      // it skipped -- that makes the pipe optin-optional, and zod's .optional()
+      // delegates to an optional inner instead of short-circuiting. Restoring
+      // the rejection with z.nonoptional() lets the outer .optional()
+      // short-circuit as it did before, while the relaxed input still accepts
+      // the partial document a dotted $set produces.
+      return z
+        .pipe(z.nonoptional(relaxedIn), def.out as z.ZodType)
+        .optional();
+    }
     default:
-      return schema.safeParse(undefined).success ? schema : schema.optional();
+      return acceptsUndefined(schema) ? schema : schema.optional();
+  }
+}
+
+// Whether a schema parses `undefined` successfully. safeParse throws rather
+// than returning a result for schemas that can only be parsed asynchronously
+// (z.promise, async refinements); treat those as not accepting undefined so
+// relaxation wraps them in .optional() instead of crashing.
+function acceptsUndefined(schema: z.ZodType): boolean {
+  try {
+    return schema.safeParse(undefined).success;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Wrapper types that keep the data shape on an inner schema, peeled so that
+// getSchemaForField can look a field up through them. relaxSchema legitimately
+// produces these -- a relaxed `default` or `prefault` is a ZodPipe, a relaxed
+// optional object is a ZodOptional -- so without this a dotted path two or more
+// levels deep ({"cfp.window.start": …}) threw "Unable to traverse schema type
+// pipe" instead of resolving the field.
+function unwrapSchemaForTraversal(schema: z.ZodType): z.ZodType {
+  let current = schema;
+  for (;;) {
+    const def = defOf(current);
+    switch (def.type) {
+      case "optional":
+      case "nullable":
+      case "nonoptional":
+      case "readonly":
+      case "catch":
+      case "default":
+      case "prefault":
+        current = def.innerType as z.ZodType;
+        break;
+      case "lazy":
+        current = (def.getter as () => z.ZodType)();
+        break;
+      case "pipe":
+        // A transform chain keeps the data shape on `in`; a preprocess wrapper
+        // (how a relaxed prefault is built) keeps it on `out`.
+        current =
+          defOf(def.in as z.ZodType).type === "transform"
+            ? (def.out as z.ZodType)
+            : (def.in as z.ZodType);
+        break;
+      default:
+        return current;
+    }
   }
 }
 
@@ -210,7 +330,7 @@ export function getSchemaForField(
   schema: z.ZodType,
   field: string,
 ): z.ZodType {
-  const def = defOf(schema);
+  const def = defOf(unwrapSchemaForTraversal(schema));
   switch (def.type) {
     case "object":
       if (field in def.shape) {
@@ -254,8 +374,6 @@ export function getSchemaForField(
       } else {
         return z.never();
       }
-    case "optional":
-      return getSchemaForField(def.innerType as z.ZodType, field);
     default:
       throw new Error(`Unable to traverse schema type ${def.type}`);
   }
@@ -365,13 +483,20 @@ export async function parseMongoModifierAsync<
     }
   }
 
-  // de-conflict $setOnInsert with other operators
+  // de-conflict $setOnInsert with other operators. Mongo rejects a modifier
+  // that touches both a path and a descendant of it ("Updating the path 'cfp'
+  // would create a conflict at 'cfp'"), so a $setOnInsert key has to give way
+  // to a related path in another operator too, not just an identical one --
+  // a dotted $set into a defaulted or prefaulted subdocument produces exactly
+  // that pair.
+  const pathsOverlap = (a: string, b: string) =>
+    a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`);
   for (const key of Object.keys(parsed.$setOnInsert)) {
     for (const operator of Object.keys(parsed)) {
       if (operator === "$setOnInsert") {
         continue;
       }
-      if (key in parsed[operator]) {
+      if (Object.keys(parsed[operator]).some((other) => pathsOverlap(key, other))) {
         delete parsed.$setOnInsert[key];
       }
     }
