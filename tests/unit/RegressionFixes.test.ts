@@ -205,3 +205,111 @@ describe("2.1.0 regression fixes", function () {
     });
   });
 });
+
+/**
+ * Regression suite for the 2.2.0 fixes:
+ *  1. `relaxSchema` had no case for zod 4's `prefault`, so every unrelated
+ *     update re-materialized the prefault value into $set (data loss)
+ *  2. `relaxSchema` did not recurse through wrapper types, so a dotted $set
+ *     into a wrapped subdocument failed validation (and `catch` had the same
+ *     data-loss shape as `prefault`)
+ *  3. a conflicting `addIndex` re-raised Mongo's error on every subsequent
+ *     write instead of surfacing once with an actionable remedy
+ */
+describe("2.2.0 regression fixes", function () {
+  this.timeout(20000);
+
+  this.afterAll(async function () {
+    if (Meteor.isClient) return;
+    for (const model of testModels) {
+      try {
+        await model.collection.dropCollectionAsync();
+      } catch (e) {
+        // Ignore errors (collection might not exist)
+      }
+    }
+    testModels.clear();
+  });
+
+  describe("prefault subdocuments (issue #2)", function () {
+    const opensAt = new Date("2026-01-01T00:00:00.000Z");
+    const closesAt = new Date("2026-02-01T00:00:00.000Z");
+
+    const EventSchema = z.object({
+      title: nonEmptyString,
+      published: z.boolean().default(false),
+      cfp: z
+        .object({
+          opensAt: z.date().optional(),
+          closesAt: z.date().optional(),
+          paused: z.boolean().default(false),
+          window: z
+            .object({
+              start: z.date().optional(),
+              end: z.date().optional(),
+            })
+            .optional(),
+        })
+        .prefault({}),
+    });
+
+    it("leaves a stored prefault subdocument untouched on an unrelated update", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_prefault_${Random.id()}`,
+        schema: EventSchema,
+      });
+      testModels.add(model);
+
+      const id = await model.insertAsync({ title: "Conf" });
+      await model.updateAsync(id, {
+        $set: { cfp: { opensAt, closesAt, paused: false } },
+      });
+
+      const configured = await model.findOneAsync(id);
+      assert.deepEqual(configured?.cfp.opensAt, opensAt);
+
+      // Previously: the relaxed schema was the live prefault schema, so this
+      // unrelated update materialized `{}` -> `{paused: false}` into $set and
+      // wiped the configured window.
+      await model.updateAsync(id, { $set: { published: true } });
+
+      const after = await model.findOneAsync(id);
+      assert.isTrue(after?.published);
+      assert.deepEqual(after?.cfp.opensAt, opensAt);
+      assert.deepEqual(after?.cfp.closesAt, closesAt);
+    });
+
+    it("still materializes the prefault on insert and upsert-insert", async function () {
+      if (Meteor.isClient) {
+        this.skip();
+        return;
+      }
+
+      const model = new Model({
+        name: `test_prefault_insert_${Random.id()}`,
+        schema: EventSchema,
+      });
+      testModels.add(model);
+
+      const id = await model.insertAsync({ title: "Inserted" });
+      const inserted = await model.findOneAsync(id);
+      // prefault values are fed *through* the inner schema, so the nested
+      // default materializes too
+      assert.deepEqual(inserted?.cfp, { paused: false });
+
+      const { insertedId } = await model.upsertAsync(
+        { title: "Upserted" },
+        { $set: { title: "Upserted" } },
+      );
+      assert.ok(insertedId);
+      const upserted = await model.findOneAsync(insertedId!);
+      assert.deepEqual(upserted?.cfp, { paused: false });
+    });
+
+  });
+});

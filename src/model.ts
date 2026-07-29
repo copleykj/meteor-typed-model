@@ -158,6 +158,34 @@ export function relaxSchema(schema: z.ZodType): z.ZodType {
         return undefined;
       });
     }
+    // zod 4 gives .prefault() its own def type, so without this case it fell
+    // through to the default branch, which returned the *live* prefault schema
+    // (it parses undefined successfully). The top-level relaxed object parse
+    // evaluates every key in the shape, including keys absent from the
+    // modifier, so the prefault materialized its value out of `undefined` and
+    // rode along in the parsed $set -- silently overwriting the stored
+    // subdocument on every unrelated update. See issue #2.
+    case "prefault": {
+      // Unlike `default`, a prefault value is an *input* value: zod feeds it
+      // through the inner schema, so nested defaults and transforms still
+      // apply. Substituting it before the (relaxed) inner schema rather than
+      // after preserves that.
+      const relaxedInner = relaxSchema(def.innerType as z.ZodType);
+      return z.preprocess((v: unknown) => {
+        if (v !== undefined) return v;
+        if (
+          IsInsert.getOrNullIfOutsideFiber() ||
+          IsUpsert.getOrNullIfOutsideFiber()
+        ) {
+          // Read per parse: like defaultValue, this may be a getter
+          return def.defaultValue;
+        }
+        // Updates leave the field alone. Every relaxed schema accepts
+        // undefined, and zod omits an absent key whose parsed value is
+        // undefined, so nothing reaches the $set.
+        return undefined;
+      }, relaxedInner);
+    }
     default:
       return schema.safeParse(undefined).success ? schema : schema.optional();
   }
