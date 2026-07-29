@@ -542,6 +542,7 @@ TaskModel.deny({
 addIndex(
   specification: Record<string, number | string>,
   options?: {
+    name?: string;
     unique?: boolean;
     sparse?: boolean;
     partialFilterExpression?: Record<string, any>;
@@ -552,11 +553,14 @@ addIndex(
 
 Declares an index. On the server the index is created immediately (`createIndexAsync` is idempotent), and every write method awaits pending creations first — so a `unique` constraint is in force before the first write. On the client the specification is only recorded (`model.indexes`).
 
+**Redefinition:** MongoDB will not redefine an index that already exists with a different definition (adding a `partialFilterExpression` to an existing index, say). When that happens the error is logged once — with the index name and the `db.<collection>.dropIndex("<name>")` command that clears it — and recorded on `model.indexErrors`; the existing index stays in place and writes continue against it. Any *other* index-creation failure (a `unique` index that can't be built over existing duplicates, for instance) is also logged and recorded, but keeps rejecting writes, since the constraint you asked for is not in force.
+
 **Parameters:**
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `specification` | `Record<string, number \| string>` | Index fields and sort direction |
+| `options.name` | `string` | Index name (defaults to MongoDB's generated `field_direction` name) |
 | `options.unique` | `boolean` | Create unique index |
 | `options.sparse` | `boolean` | Create sparse index (omits documents without field) |
 | `options.partialFilterExpression` | `object` | Index only documents matching filter |

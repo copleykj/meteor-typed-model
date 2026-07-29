@@ -361,7 +361,8 @@ tests/
 │   ├── AllowDeny.test.ts        # Allow/deny rule integration tests
 │   ├── DenyUntrusted.test.ts    # Protected field tests
 │   ├── DatabaseValidation.test.ts # attachValidator / MongoDB JSON Schema tests
-│   └── ExistingCollection.test.ts # Wrapping Meteor.users / issue #1 regression
+│   ├── ExistingCollection.test.ts # Wrapping Meteor.users / issue #1 regression
+│   └── RegressionFixes.test.ts  # Per-release regression suites (2.1.0, 2.2.0)
 └── client/                       # Client-side tests
     ├── basic.test.ts            # Basic package loading and functionality tests
     └── DenyUntrusted.test.ts    # Client-side protected field enforcement
@@ -375,9 +376,9 @@ already run — which silently yields zero registered tests.
 
 ### Test Coverage
 
-The package includes **144 tests**: 112 server-side and 32 client-side, all passing.
+The package includes **158 tests**: 126 server-side and 32 client-side, all passing.
 
-#### Server-Side Tests (112 tests)
+#### Server-Side Tests (126 tests)
 
 **Model.test.ts** (`tests/unit/Model.test.ts`) - 17 tests
 - `bypassSchema` option testing for insert and update operations
@@ -404,7 +405,7 @@ The package includes **144 tests**: 112 server-side and 32 client-side, all pass
 - `nonEmptyString` helper validation
 - `allowedEmptyString` explicit opt-in
 
-#### Client-Side Tests (4 tests)
+#### Client-Side Tests (32 tests)
 
 **basic.test.ts** (`tests/client/basic.test.ts`) - 4 tests
 - Package loading and exports verification

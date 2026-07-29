@@ -1,5 +1,68 @@
 # Typed Model Change Log
 
+## v2.2.0
+
+Three bugs found in production use on 2.1.0 — two of them silent data loss
+in update modifiers, one an index misconfiguration that wedged every write.
+
+### Fixes
+
+- **`.prefault()` no longer overwrites stored subdocuments on unrelated
+  updates.** ([#2](https://github.com/copleykj/meteor-typed-model/issues/2))
+  zod 4 gives `.prefault()` its own def type, which `relaxSchema` had no
+  case for, so the *live* prefault schema ended up in the schema used to
+  parse update modifiers. The top-level parse evaluates every key in the
+  shape, including keys the modifier doesn't carry, so the prefault
+  materialized its value out of `undefined` and that value rode along in
+  `$set` — silently replacing the stored subdocument on every unrelated
+  update. Prefault values are now materialized only under insert/upsert,
+  like `.default()`. Because a prefault value is an *input* value it is
+  still fed through the schema, so nested defaults inside a prefaulted
+  subdocument continue to materialize on upsert-inserts.
+- **`.catch()` had the same bug and is fixed the same way.** An absent key
+  tripped the catch, which materialized `catchValue` into `$set` and reset
+  the stored field. It now fires only for a value the modifier carried.
+- **A dotted `$set` into a wrapped subdocument no longer fails validation.**
+  `relaxSchema` now recurses through every wrapper zod 4 exposes —
+  `optional`, `nonoptional`, `nullable` (and `.nullish()`), `readonly`,
+  `catch`, `lazy`, and `.transform()` chains — instead of returning them
+  with a *strict* inner object that rejected the partial document a dotted
+  update produces. Codecs are left alone: rebuilding one as a plain pipe
+  would drop its encode direction. `.transform()` chains keep their previous
+  behavior for absent values, so the auto-managed timestamp/user types —
+  whose transforms are meant to run on `undefined` — are unaffected.
+- **Dotted paths two or more levels deep no longer throw "Unable to traverse
+  schema type pipe".** `getSchemaForField` peels wrapper types before
+  looking up a field — a relaxed `default`/`prefault` is a `ZodPipe`.
+- **`$setOnInsert` no longer conflicts with a dotted `$set`.**
+  De-confliction now drops a `$setOnInsert` key whose path overlaps a path
+  in another operator, not only an identical one; `$set {"cfp.paused"}`
+  alongside `$setOnInsert {"cfp"}` made MongoDB reject the whole modifier
+  with "Updating the path 'cfp' would create a conflict at 'cfp'".
+- **A conflicting `addIndex` no longer poisons every subsequent write.**
+  Redefining an existing index key (same keys, different options) makes
+  MongoDB throw `IndexKeySpecsConflict`, and that rejection was re-raised on
+  every write, so unrelated methods failed with Meteor's generic "An error
+  occurred when creating an index…". A conflict is now logged once — naming
+  the index and the collection, and spelling out the
+  `db.<collection>.dropIndex("<name>")` remedy — and then allowed to pass:
+  an index on those keys exists, the collection is usable, and failing every
+  write turns a deploy-time misconfiguration into an outage. Other
+  index-creation failures (a `unique` index that can't be built over
+  existing duplicates, say) still reject writes — the constraint isn't in
+  force — but now with a message that names the collection and the index.
+- **`relaxSchema` no longer crashes on schemas that can only be parsed
+  asynchronously.** Its `undefined` probe used `safeParse`, which throws
+  rather than returning a result for `z.promise` and async refinements.
+
+### Features
+
+- **`addIndex` accepts a `name` option.** It was silently dropped by the
+  allowed-options filter, so MongoDB's auto-generated name always won and a
+  conflicting index could only be resolved by hand.
+- **`model.indexErrors`** records index creations that failed, so an app can
+  report index misconfiguration without scraping the console.
+
 ## v2.1.0
 
 Fixes found building a production app (Posium) on 2.0.0 — three result-type
