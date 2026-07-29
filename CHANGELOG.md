@@ -3,7 +3,8 @@
 ## v2.2.0
 
 Three bugs found in production use on 2.1.0 — two of them silent data loss
-in update modifiers, one an index misconfiguration that wedged every write.
+in update modifiers, one an index misconfiguration that wedged every write —
+plus the fallout found while fixing them.
 
 ### Fixes
 
@@ -21,16 +22,36 @@ in update modifiers, one an index misconfiguration that wedged every write.
   subdocument continue to materialize on upsert-inserts.
 - **`.catch()` had the same bug and is fixed the same way.** An absent key
   tripped the catch, which materialized `catchValue` into `$set` and reset
-  the stored field. It now fires only for a value the modifier carried.
+  the stored field. It now fires only for a value the modifier actually
+  carried — while still materializing on insert and upsert-insert, where a
+  strict insert would also produce the catch value.
 - **A dotted `$set` into a wrapped subdocument no longer fails validation.**
-  `relaxSchema` now recurses through every wrapper zod 4 exposes —
+  `relaxSchema` now recurses through the wrapper types zod 4 exposes —
   `optional`, `nonoptional`, `nullable` (and `.nullish()`), `readonly`,
-  `catch`, `lazy`, and `.transform()` chains — instead of returning them
-  with a *strict* inner object that rejected the partial document a dotted
-  update produces. Codecs are left alone: rebuilding one as a plain pipe
-  would drop its encode direction. `.transform()` chains keep their previous
-  behavior for absent values, so the auto-managed timestamp/user types —
-  whose transforms are meant to run on `undefined` — are unaffected.
+  `catch`, `lazy`, `.transform()` chains and `z.preprocess()` — instead of
+  returning them with a *strict* inner object that rejected the partial
+  document a dotted update produces. Codecs are the exception, and are left
+  alone: rebuilding one as a plain pipe would drop its encode direction.
+  `.transform()` chains keep their previous behavior for absent values, so
+  the auto-managed timestamp/user types — whose transforms are meant to run
+  on `undefined` — are unaffected.
+  - *Side effect:* a wrapped subdocument is relaxed to a `looseObject`, as
+    an unwrapped one already was, so a `$set` carrying unknown keys inside
+    an optional or nullable subdocument is now accepted by the application
+    layer. `attachValidator` still rejects it at the database layer.
+- **Recursive schemas survive relaxation.** Recursing through the wrappers
+  meant zod 4's getter idiom (`get child() { return Node.optional() }`)
+  reached itself again and blew the stack at Model construction;
+  `relaxSchema` now tracks in-progress relaxations and closes the cycle with
+  a deferred `z.lazy()`.
+- **Wrapped defaults are no longer lost on upsert-inserts.** zod's
+  `handleOptionalResult` discards a parse payload carrying the `fallback`
+  flag that every transform sets, so a `ZodOptional` anywhere above a
+  relaxed `default` (which is a transform) silently dropped it from
+  `$setOnInsert` — `upsertAsync` created documents missing fields
+  `insertAsync` fills in, with no validation error anywhere because the
+  schema still *accepts* the missing field. Relaxation no longer re-wraps
+  inner schemas in `.optional()`; every branch already accepts `undefined`.
 - **Dotted paths two or more levels deep no longer throw "Unable to traverse
   schema type pipe".** `getSchemaForField` peels wrapper types before
   looking up a field — a relaxed `default`/`prefault` is a `ZodPipe`.
@@ -38,22 +59,36 @@ in update modifiers, one an index misconfiguration that wedged every write.
   De-confliction now drops a `$setOnInsert` key whose path overlaps a path
   in another operator, not only an identical one; `$set {"cfp.paused"}`
   alongside `$setOnInsert {"cfp"}` made MongoDB reject the whole modifier
-  with "Updating the path 'cfp' would create a conflict at 'cfp'".
-- **A conflicting `addIndex` no longer poisons every subsequent write.**
+  with "Updating the path 'cfp' would create a conflict at 'cfp'". The rule
+  is segment-based, so siblings (`cfpNotes`) are unaffected. Note that this
+  also applies to a `$setOnInsert` key *you* supplied: the `$setOnInsert`
+  side always gives way, since MongoDB would reject the pair either way.
+- **A conflicting `addIndex` no longer fails with a generic error.**
   Redefining an existing index key (same keys, different options) makes
   MongoDB throw `IndexKeySpecsConflict`, and that rejection was re-raised on
   every write, so unrelated methods failed with Meteor's generic "An error
-  occurred when creating an index…". A conflict is now logged once — naming
+  occurred when creating an index…". Conflicts are now logged once — naming
   the index and the collection, and spelling out the
-  `db.<collection>.dropIndex("<name>")` remedy — and then allowed to pass:
-  an index on those keys exists, the collection is usable, and failing every
-  write turns a deploy-time misconfiguration into an outage. Other
-  index-creation failures (a `unique` index that can't be built over
-  existing duplicates, say) still reject writes — the constraint isn't in
-  force — but now with a message that names the collection and the index.
-- **`relaxSchema` no longer crashes on schemas that can only be parsed
-  asynchronously.** Its `undefined` probe used `safeParse`, which throws
-  rather than returning a result for `z.promise` and async refinements.
+  `db.<collection>.dropIndex("<name>")` remedy — and recorded on
+  `model.indexErrors`. Writes continue only when the index already in place
+  enforces what was declared (`unique`, `sparse`, `partialFilterExpression`
+  and `expireAfterSeconds` all match, so the difference is cosmetic — a
+  name, typically). If any of them differs, the declared index is *not* in
+  force and writes keep rejecting: a `unique` declaration landing on a
+  non-unique index would leave the constraint silently unenforced, which is
+  worse than a loud failure. Other index-creation failures (a `unique` index
+  that can't be built over existing duplicates, say) fail closed the same
+  way, now with a message that names the collection and the index.
+- **A schema that throws while being probed is no longer silently skipped.**
+  `relaxSchema` probes each schema with `undefined` once, at Model
+  construction, outside any operation context — so a transform that depends
+  on that context (`v => v ?? Meteor.userId()`) threw during the probe and
+  the schema was classified as rejecting `undefined` forever, quietly never
+  running again. The probe now distinguishes "parsed, with issues" from
+  "threw": zod's async-parse marker (`z.promise`, async refinements) is
+  treated as rejecting `undefined`, any other throw as accepting it — the
+  probe reached the schema's own code, so it does process `undefined` — and
+  both warn.
 
 ### Features
 
@@ -62,6 +97,8 @@ in update modifiers, one an index misconfiguration that wedged every write.
   conflicting index could only be resolved by hand.
 - **`model.indexErrors`** records index creations that failed, so an app can
   report index misconfiguration without scraping the console.
+- **`defaultIndexName` and `isIndexConflictError`** are exported for apps
+  that want to classify or report index problems themselves.
 
 ## v2.1.0
 

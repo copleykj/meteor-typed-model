@@ -109,6 +109,38 @@ TaskModel.collection.createIndex({ title: 1 });
 
 ---
 
+#### `indexes`
+
+```typescript
+readonly indexes: ModelIndexSpecification[]
+```
+
+The index specifications declared with `addIndex`, in declaration order.
+
+---
+
+#### `indexErrors`
+
+```typescript
+readonly indexErrors: Error[]
+```
+
+Index creations that failed, in declaration order — each is also logged when it happens. Report these at startup if you want index misconfiguration to be visible without reading the console.
+
+**Example:**
+
+```typescript
+Meteor.startup(() => {
+  for (const model of AllModels) {
+    for (const error of model.indexErrors) {
+      reportToSentry(error);
+    }
+  }
+});
+```
+
+---
+
 ### CRUD Methods
 
 #### `insertAsync`
@@ -553,7 +585,14 @@ addIndex(
 
 Declares an index. On the server the index is created immediately (`createIndexAsync` is idempotent), and every write method awaits pending creations first — so a `unique` constraint is in force before the first write. On the client the specification is only recorded (`model.indexes`).
 
-**Redefinition:** MongoDB will not redefine an index that already exists with a different definition (adding a `partialFilterExpression` to an existing index, say). When that happens the error is logged once — with the index name and the `db.<collection>.dropIndex("<name>")` command that clears it — and recorded on `model.indexErrors`; the existing index stays in place and writes continue against it. Any *other* index-creation failure (a `unique` index that can't be built over existing duplicates, for instance) is also logged and recorded, but keeps rejecting writes, since the constraint you asked for is not in force.
+**Redefinition:** MongoDB will not redefine an index that already exists with a different definition. When that happens the error is logged once — with the index name and the `db.<collection>.dropIndex("<name>")` command that clears it — and recorded on `model.indexErrors`. What happens next depends on what the existing index enforces:
+
+- **The existing index enforces the same constraints** (`unique`, `sparse`, `partialFilterExpression` and `expireAfterSeconds` all match — the difference is cosmetic, typically just a name): writes continue against it.
+- **Any of those differs** (a `unique` declaration landing on a non-unique index, or a new `partialFilterExpression`): the index you declared is *not* in force, so writes keep rejecting until you drop the stale index. Continuing here would leave a uniqueness constraint silently unenforced, which is worse than a loud failure.
+
+Any other index-creation failure (a `unique` index that can't be built over existing duplicates, for instance) also keeps rejecting writes, for the same reason.
+
+Meteor has its own escape hatch for the cosmetic case: setting `Meteor.settings.packages.mongo.reCreateIndexOnOptionMismatch` makes `Mongo.Collection.createIndexAsync` drop and re-create an index whose options mismatch. It only triggers on MongoDB's "An equivalent index already exists with the same name but different options." wording, so it does not cover every conflict — and dropping a large index in production is not free.
 
 **Parameters:**
 
@@ -595,6 +634,17 @@ TaskModel.addIndex(
 ```
 
 **Note:** Indexes are only created on the server. Multiple calls with the same specification will add multiple index definitions (usually not desired).
+
+#### Index helpers
+
+Two helpers used by `addIndex` are exported for apps that want to classify or report index problems themselves:
+
+```typescript
+defaultIndexName(index: NormalizedIndexSpecification): string
+isIndexConflictError(error: unknown): boolean
+```
+
+`defaultIndexName` reproduces MongoDB's auto-generated name (`{orgId: 1, slug: -1}` → `"orgId_1_slug_-1"`), which is the name `dropIndex` takes. `isIndexConflictError` reports whether an error is MongoDB refusing to redefine an existing index (`IndexKeySpecsConflict` / `IndexOptionsConflict`); it matches on the error message as well as the code, because Meteor's `Collection.createIndexAsync` re-throws a `Meteor.Error` that drops `code` and `codeName`.
 
 ---
 

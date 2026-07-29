@@ -376,9 +376,9 @@ already run — which silently yields zero registered tests.
 
 ### Test Coverage
 
-The package includes **158 tests**: 126 server-side and 32 client-side, all passing.
+The package includes **166 tests**: 134 server-side and 32 client-side, all passing.
 
-#### Server-Side Tests (126 tests)
+#### Server-Side Tests (134 tests)
 
 **Model.test.ts** (`tests/unit/Model.test.ts`) - 17 tests
 - `bypassSchema` option testing for insert and update operations
