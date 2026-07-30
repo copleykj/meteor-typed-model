@@ -9,6 +9,11 @@ import {
 } from "../lib/clientTestModels";
 
 describe("Client-side denyUntrusted protection", function () {
+  // Every denied update here is a real DDP round trip whose local simulation
+  // then has to be reverted, which lands close enough to mocha's 2s default to
+  // fail on it intermittently
+  this.timeout(15000);
+
   // Clean up after each test to avoid interference
   this.afterEach(async function () {
     // Client can only remove documents by ID, so we'll fetch all IDs first
@@ -430,6 +435,46 @@ describe("Client-side denyUntrusted protection", function () {
         assert.equal(error.error, "untrusted-field-modification");
         assert.include(error.reason, "updatedAt");
       }
+    });
+  });
+
+  // The 2.3.0 security fixes, over a real DDP round trip. The server-side suite
+  // (tests/unit/ClientWritePath.test.ts) covers the same ground through
+  // Meteor's own _validatedUpdateAsync/_validatedInsertAsync entry points; these
+  // two are here because a browser is what actually reported them.
+  describe("forged trust marker (2.3.0)", function () {
+    it("cannot buy write access to a protected field with a trust marker", async function () {
+      const id = await ManualProtected.collection.insertAsync({
+        name: "Test User",
+        email: "test@example.com",
+      } as any);
+
+      try {
+        await ManualProtected.collection.updateAsync(id, {
+          $set: {
+            isAdmin: true,
+            role: "admin",
+            // Up to 2.2.0 this key turned the protected-field check off
+            _meteortypedmodelTrusted: true,
+          },
+        } as any);
+        assert.fail("Should have been denied");
+      } catch (error: any) {
+        assert.equal(error.error, "untrusted-field-modification");
+      }
+    });
+
+    it("still lets a Model update through, timestamps and all", async function () {
+      // The reason the marker existed: the client-side parse materializes
+      // `updatedAt`, which withTimestamps protects. The client no longer sends
+      // it -- the server fills it in -- so this has to keep working.
+      const id = await Timestamped.insertAsync({ name: "Test" });
+      const result = await Timestamped.updateAsync(id, {
+        $set: { name: "Renamed" },
+      });
+      assert.equal(result, 1);
+      const doc = await Timestamped.collection.findOneAsync(id);
+      assert.equal(doc?.name, "Renamed");
     });
   });
 

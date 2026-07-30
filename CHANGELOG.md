@@ -1,5 +1,114 @@
 # Typed Model Change Log
 
+## v2.3.0
+
+**Security release. Two vulnerabilities in the enforcement of client
+(untrusted) writes, both present since the features shipped — `denyUntrusted`
+in 1.1.0, the validation deny rule in 2.0.0 — and both reachable by any client
+that can write to a collection at all. Upgrade if your app lets clients write
+to a Model collection directly (allow/deny rules rather than Meteor methods).**
+
+Neither bug affects server-side writes, and neither affects collections a
+client cannot write to: Meteor's deny rules only run for client-initiated
+(DDP) operations, so an app that routes every write through Meteor methods was
+never exposed. `attachValidator: true` limited the second bug to what the
+database validator would also accept.
+
+They were found by an adversarial review of a consuming app that pushed real
+probes through `_validatedUpdateAsync` — the entry point Meteor itself uses
+for a browser's `update` message. The package's own tests had never exercised
+it, which is how both survived: every existing `denyUntrusted` test either
+asserted on the *schema* (which fields are protected) or called through code
+paths that are trusted by definition. `tests/unit/ClientWritePath.test.ts`
+closes that gap.
+
+### Security fixes
+
+- **`denyUntrusted` could be switched off by the client it was protecting
+  against.** The protected-field deny rule accepted a marker key
+  (`_meteortypedmodelTrusted`) in the incoming document/modifier as proof that
+  the write came from trusted code, and skipped every protected-field check
+  when it was present. The marker travelled inside the client's own payload,
+  so any client could include it and then write **every** protected field:
+  roles and permission flags, ownership and tenancy keys, counters, balances,
+  workflow-stage fields, audit timestamps — anything wrapped in
+  `denyUntrusted()`, on any document it was allowed to update at all
+  (including its own).
+
+  The marker existed for a real reason: `Model.insertAsync()` /
+  `updateAsync()` parse before writing, and that parse materializes
+  schema-managed fields — `updatedAt`, `createdBy`, defaults — which are
+  themselves protected. A trusted client write therefore *had* to be able to
+  carry protected fields. That is no longer true, and nothing in a payload is
+  trusted any more:
+  - The Model methods now **strip** protected fields from a write before it
+    leaves the client, rather than marking them as blessed.
+  - The **server** fills those fields back in, in the validation deny rule,
+    from the same parse the server's own write methods use. A client's value
+    for a protected field is never stored — not preferred, not compared,
+    never stored.
+  - The protected-field deny rule now refuses **any** protected field from a
+    client, with no bypass. A `_meteortypedmodelTrusted` key arriving from an
+    older client bundle is stripped so it can't be persisted, and is
+    otherwise ignored.
+
+  *Consequences worth knowing:* client-initiated writes now get their
+  timestamps and user IDs from the server clock and the DDP connection's
+  `userId`, not from the browser (previously a client could choose both).
+  Client writes that go through the collection directly rather than through a
+  Model method now get their schema-managed protected fields populated too,
+  where before those fields were simply absent.
+
+- **Client update modifiers were not validated.** The validation deny rule
+  parsed the whole modifier against the relaxed *document* schema. A
+  modifier's top-level keys are operators (`$set`, `$inc`, …) — unknown keys
+  on the loose object relaxation produces — so no field of the schema was
+  ever exercised (each parsed `undefined`, which every relaxed schema
+  accepts) and the parse always succeeded. Anything a client could put in a
+  `$set` was written: strings past their `.max()`, numbers where the schema
+  says string, a string where the schema says array, fields not in the schema
+  at all.
+
+  Client modifiers now go through `parseMongoModifierAsync`, the same
+  modifier-aware path the server's write methods use: it distinguishes the
+  operators, resolves dotted keys against subdocument schemas, and parses
+  each operand against the field's own schema. Three additions on top of it,
+  all for the client path only:
+  - **Off-schema paths are rejected.** Neither parse can see them (a zod
+    object *strips* unknown keys instead of rejecting them, and the relaxed
+    schemas are deliberately loose), so `$set`/`$unset` keys and the keys of
+    an inserted document are checked against the schema separately. A path
+    the check cannot resolve is treated as known — this gate is for typos and
+    injected fields, and must not lock an app out of its own collection.
+  - **`$unset` is checked.** It is the one operator with no value to parse, so
+    what it would leave behind is checked instead: a client cannot unset a
+    field the schema requires, defaults, or auto-manages.
+  - **Client inserts are validated in insert context** (`IsInsert`), so the
+    document is checked against what the schema would actually produce for an
+    insert, and validated asynchronously (async refinements now work).
+
+  *Behavior change:* a client modifier using an operator this package cannot
+  parse — `$pop`, `$bit`, `$currentDate`, `$rename` — is now rejected with a
+  validation error rather than written unvalidated. This matches what
+  `Model.updateAsync()` has always done on the server (`Unknown modifier
+  $pop`). Apps whose clients write those operators through the collection
+  directly need a Meteor method instead.
+
+### Notes
+
+- Partial updates, dotted paths into subdocuments, `$inc`/`$push`/`$addToSet`
+  operand parsing, and `default`/`prefault`/`catch` materialization on
+  upsert-inserts are all unchanged — the 2.2.0 regression suite plus new
+  client-path coverage for each.
+- A client-initiated `upsert` was, and remains, refused by Meteor itself on
+  any collection with allow/deny rules (which is every Model collection), so
+  the `$setOnInsert` half of the marker was never reachable from a browser.
+- `Model.updateAsync()` on the client now returns `0` without writing when
+  stripping protected fields leaves nothing to write (an update whose only
+  content was a materialized `updatedAt`).
+- `schemaKnowsPath(schema, path)` is exported for apps that want the same
+  off-schema check for their own client-facing paths.
+
 ## v2.2.0
 
 Three bugs found in production use on 2.1.0 — two of them silent data loss

@@ -149,6 +149,18 @@ The `denyUntrusted` helper prevents untrusted (client-side) code from modifying 
 
 **Implementation:** Protection is enforced via Meteor's `deny()` system, which means it works even if the underlying collection is accessed directly (not through Model methods). The deny rules are automatically registered when the Model is constructed.
 
+**A client write may never carry a protected field (2.3.0).** The client-side
+Model methods parse before writing, and that parse materializes schema-managed
+fields (`updatedAt`, `createdBy`, defaults) which are themselves protected — so
+they are *stripped* from the write on the client, and the server recomputes them
+from the schema in the validation deny rule (`materializeProtectedFieldsIntoDoc`
+/ `materializeProtectedFieldsIntoModifier`). The protected-field rule therefore
+refuses every protected field a client sends, unconditionally. Do not
+reintroduce an in-payload trust signal of any kind: 2.2.0 and earlier honored a
+`_meteortypedmodelTrusted` key in the document/modifier, which travelled inside
+the client's own data and let any client write every protected field. The key is
+now only ever stripped.
+
 **Basic Usage:**
 ```typescript
 import { Model, CustomTypes } from 'meteor/typed:model';
@@ -262,6 +274,13 @@ await Users.updateAsync(userId, {
 - **Server-side direct calls bypass deny rules** (as designed by Meteor)
 - **Client-initiated operations (via DDP) trigger deny rules** and are blocked
 - `bypassSchema` option skips Zod validation but deny rules still apply (unless called from server)
+- Client-initiated **update modifiers** are validated through
+  `parseMongoModifierAsync` (the same path the server's write methods use), plus
+  three client-only gates: off-schema paths are rejected (`schemaKnowsPath` —
+  neither parse can see them, since zod objects strip unknown keys and the
+  relaxed schemas are loose), `$unset` of a field the schema fills in is
+  rejected, and an operator the package cannot parse (`$pop`, `$bit`,
+  `$currentDate`, `$rename`) is rejected rather than written unvalidated
 
 **Migration from collection2/simple-schema:**
 ```typescript
@@ -362,7 +381,8 @@ tests/
 │   ├── DenyUntrusted.test.ts    # Protected field tests
 │   ├── DatabaseValidation.test.ts # attachValidator / MongoDB JSON Schema tests
 │   ├── ExistingCollection.test.ts # Wrapping Meteor.users / issue #1 regression
-│   └── RegressionFixes.test.ts  # Per-release regression suites (2.1.0, 2.2.0)
+│   ├── RegressionFixes.test.ts  # Per-release regression suites (2.1.0, 2.2.0)
+│   └── ClientWritePath.test.ts  # The real client-mutation entry points (2.3.0 security suite)
 └── client/                       # Client-side tests
     ├── basic.test.ts            # Basic package loading and functionality tests
     └── DenyUntrusted.test.ts    # Client-side protected field enforcement
@@ -376,9 +396,23 @@ already run — which silently yields zero registered tests.
 
 ### Test Coverage
 
-The package includes **166 tests**: 134 server-side and 32 client-side, all passing.
+The package includes **187 tests**: 153 server-side and 34 client-side, all passing.
 
-#### Server-Side Tests (134 tests)
+**Client writes must be tested through Meteor's own entry points.** Deny rules
+only run for client-initiated (DDP) operations, so a server-side call to a Model
+method — or to `collection.updateAsync()` — never reaches them. A test that
+means to exercise client enforcement has to go through
+`collection._validatedInsertAsync(userId, doc, null)` /
+`collection._validatedUpdateAsync(userId, selector, modifier, {})`, which is
+what Meteor calls when a browser's `/collection/insert` or `/collection/update`
+message arrives (allow rules included: a restricted collection with no allow
+rule refuses the write before any deny rule runs, so the fixture must register
+one). Both 2.3.0 vulnerabilities survived because nothing in the suite did this
+— `tests/unit/ClientWritePath.test.ts` is the harness for it, and
+`tests/client/DenyUntrusted.test.ts` covers the same ground over a real DDP
+round trip.
+
+#### Server-Side Tests (153 tests)
 
 **Model.test.ts** (`tests/unit/Model.test.ts`) - 17 tests
 - `bypassSchema` option testing for insert and update operations
@@ -405,7 +439,7 @@ The package includes **166 tests**: 134 server-side and 32 client-side, all pass
 - `nonEmptyString` helper validation
 - `allowedEmptyString` explicit opt-in
 
-#### Client-Side Tests (32 tests)
+#### Client-Side Tests (34 tests)
 
 **basic.test.ts** (`tests/client/basic.test.ts`) - 4 tests
 - Package loading and exports verification

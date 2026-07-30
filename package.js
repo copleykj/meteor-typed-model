@@ -1,7 +1,7 @@
 /* global Package, Npm */
 Package.describe({
   name: 'typed:model',
-  version: '2.2.0',
+  version: '2.3.0',
   summary: 'A Zod validated wrapper around Meteor\'s Mongo.Collection for your meteor app',
   git: 'https://github.com/copleykj/meteor-typed-model',
   documentation: 'README.md'

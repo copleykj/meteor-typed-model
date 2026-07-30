@@ -955,12 +955,18 @@ const TaskModel = getModelByName('tasks');
 - Full schema validation on all operations
 - Allow/deny rules enforced
 - `bypassSchema` throws error
+- Protected (`denyUntrusted`) fields are stripped from the write before it is
+  sent, and refused if a client sends one anyway; the server computes their
+  values in its validation deny rule
 
 **Server:**
 - Schema validation in Model methods
 - Direct collection access skips validation
 - `bypassSchema` available
 - Allow/deny rules still enforced for client-initiated operations
+- A client-initiated update is re-validated here through the modifier-aware
+  parse (`parseMongoModifierAsync`), operator by operator — the client's own
+  validation is a convenience, not the enforcement point
 
 ### Error Formatting
 

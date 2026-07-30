@@ -18,3 +18,6 @@ import "./unit/DenyUntrusted.test";
 import "./unit/DatabaseValidation.test";
 import "./unit/ExistingCollection.test";
 import "./unit/RegressionFixes.test";
+// The real client-mutation entry points (_validatedInsertAsync /
+// _validatedUpdateAsync) -- the only server-side way to exercise deny rules
+import "./unit/ClientWritePath.test";

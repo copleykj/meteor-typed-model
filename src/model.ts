@@ -15,7 +15,7 @@ import {
   stringId,
 } from "./customTypes";
 import type { MongoRecordZodType } from "./generateJsonSchema";
-import generateJsonSchema from "./generateJsonSchema";
+import generateJsonSchema, { catchallOf } from "./generateJsonSchema";
 import validateSchema from "./validateSchema";
 import type { AllowRules, DenyRules } from "./allowDeny";
 import {
@@ -493,6 +493,94 @@ export function getSchemaForField(
   }
 }
 
+// Mongo's ways of naming a position in an array: an index, the positional
+// operator, or a filtered positional operator.
+function isArrayPosition(part: string): boolean {
+  return /^\d+$/.test(part) || part === "$" || /^\$\[.*\]$/.test(part);
+}
+
+/**
+ * Whether the schema knows about a dotted field path — a `$set` key, or a key
+ * of a document being inserted.
+ *
+ * Client writes need this because neither parse can see an off-schema field: a
+ * zod object *strips* unknown keys rather than rejecting them, and the relaxed
+ * schemas an update is parsed against are deliberately loose (a modifier's
+ * top-level keys are operators, so relaxSchema has to tolerate keys that aren't
+ * in the shape at all). Both parses therefore succeed while the unknown field
+ * rides along into the document.
+ *
+ * A path the walk cannot decide is reported as known. The gate is here to catch
+ * typos and injected fields; a schema it can't read must not lock an app out of
+ * its own collection.
+ */
+export function schemaKnowsPath(schema: z.ZodType, path: string): boolean {
+  const [head, ...rest] = path.split(".");
+  if (!head) {
+    return true;
+  }
+
+  let def: AnyDef;
+  try {
+    def = defOf(unwrapSchemaForTraversal(schema));
+  } catch (e) {
+    return true;
+  }
+
+  // Resolve the rest of the path against the schema of the field we just
+  // stepped into
+  const descend = (field: z.core.$ZodType | undefined): boolean => {
+    if (!field || defOf(field).type === "never") {
+      return false;
+    }
+    return (
+      rest.length === 0 || schemaKnowsPath(field as z.ZodType, rest.join("."))
+    );
+  };
+
+  switch (def.type) {
+    case "object": {
+      const shape = def.shape as Record<string, z.core.$ZodType>;
+      if (head in shape) {
+        return descend(shape[head]);
+      }
+      // An object that accepts unknown keys (loose/passthrough, or a typed
+      // catchall) knows this one by definition; validating its value is the
+      // parse's job, not this walk's.
+      const catchall = catchallOf(def as z.core.$ZodObjectDef);
+      return catchall ? descend(catchall) : false;
+    }
+    // Covers both z.union and z.discriminatedUnion: any member that knows the
+    // path makes it a legitimate write
+    case "union":
+      return (def.options as z.core.$ZodType[]).some((option) =>
+        schemaKnowsPath(option as z.ZodType, path),
+      );
+    case "intersection":
+      return [def.left, def.right].some((side) =>
+        schemaKnowsPath(side as z.ZodType, path),
+      );
+    case "record":
+      return (def.keyType as z.ZodType).safeParse(head).success
+        ? descend(def.valueType as z.core.$ZodType)
+        : false;
+    case "array":
+      return isArrayPosition(head) ? descend(def.element as z.core.$ZodType) : false;
+    case "tuple": {
+      if (!isArrayPosition(head)) {
+        return false;
+      }
+      // A positional operator doesn't say which element it lands on
+      if (!/^\d+$/.test(head)) {
+        return true;
+      }
+      return descend((def.items as z.core.$ZodType[])[Number(head)]);
+    }
+    default:
+      return true;
+  }
+}
+
 export async function parseMongoOperationAsync(
   relaxedSchema: z.ZodType,
   operation: Record<string, any>,
@@ -805,7 +893,36 @@ export type ModelResultType<
   F extends FieldsOf<T>
 > = SelectedFields<SelectorToResultType<T, S>, F>;
 
+// Remove a (possibly nested) key, copying only the objects along the path and
+// leaving the original untouched. Stops at anything that isn't a plain
+// container: a protected field's parent is an object or it doesn't exist.
+function deletePath<T extends Record<string, any>>(root: T, parts: string[]): T {
+  const [head, ...rest] = parts;
+  if (!head || !root || typeof root !== "object" || !(head in root)) {
+    return root;
+  }
+  if (rest.length === 0) {
+    const { [head]: _removed, ...remaining } = root;
+    return remaining as T;
+  }
+  const child = root[head];
+  if (!child || typeof child !== "object" || child.constructor !== Object) {
+    return root;
+  }
+  const updated = deletePath(child as Record<string, any>, rest);
+  return updated === child ? root : { ...root, [head]: updated };
+}
+
 export const AllModels = new Set<Model<any, any>>();
+
+// Up to 2.2.0 the Model methods stamped this key into client-side writes and the
+// protected-field deny rule treated it as proof that the write came from trusted
+// code. It travelled inside the client's own document/modifier, so any client
+// could stamp it themselves and write every protected field (see the 2.3.0
+// CHANGELOG). Nothing trusts it any more; the deny rules only strip it, so that
+// a client bundle built against an older release can't leave it behind in a
+// stored document.
+const LegacyTrustMarker = "_meteortypedmodelTrusted";
 
 class Model<
   Schema extends MongoRecordZodType,
@@ -891,22 +1008,30 @@ class Model<
   }
 
   /**
-   * Set up validation deny rules that run on client-side operations
-   * First deny: protected fields - prevents client from modifying denyUntrusted fields
-   * Second deny: "clean" phase - applies transforms and defaults
-   * Third deny: validation phase - runs Zod schema validation
+   * Set up the deny rules that guard client-initiated (DDP) writes. Meteor runs
+   * them in registration order and awaits promise-returning rules, and the
+   * document/modifier they receive is the very object that goes on to Mongo —
+   * so a rule can both reject a write and correct it.
+   *
+   * First deny: protected fields (denyUntrusted). Any protected field a client
+   * touches is refused, with no exception and no bypass. The values of those
+   * fields are the server's to compute, which is what the third rule does — the
+   * client is never asked for them and never believed about them.
+   *
+   * Second deny: reserved for app-visible ordering; see the note below.
+   *
+   * Third deny: validation, and materialization of the schema-managed values
+   * for protected fields.
    */
   private setupValidationDenyRules(): void {
     // First deny rule: Check protected fields (denyUntrusted)
     // This deny rule actually denies (returns true) if client tries to modify protected fields
     this.collection.deny({
       insert: (userId, doc: any) => {
-        // Skip protected field checks if this is a trusted Model method transform
-        // The marker is added by Model.insertAsync() and removed here
-        if (doc._meteortypedmodelTrusted === true) {
-          delete doc._meteortypedmodelTrusted;
-          return false;
-        }
+        // A trust marker in the payload proves nothing: it is the client's own
+        // data. Strip it so it can't be stored, then check the document like
+        // any other.
+        delete doc[LegacyTrustMarker];
 
         // Check if any protected fields are being set
         if (this.protectedFields.size === 0) return false;
@@ -939,23 +1064,23 @@ class Model<
         return false;
       },
       update: (userId, doc, fieldNames, modifier: any) => {
-        // Skip protected field checks if this is a trusted Model method transform
-        // The marker is added by Model.updateAsync()/upsertAsync() and removed here
-        if (modifier.$set?._meteortypedmodelTrusted === true) {
-          delete modifier.$set._meteortypedmodelTrusted;
-          // Clean up empty $set
-          if (Object.keys(modifier.$set).length === 0) {
-            delete modifier.$set;
+        // As on insert: strip the marker, trust nothing about it
+        for (const operand of Object.values(modifier)) {
+          if (operand && typeof operand === "object") {
+            delete (operand as Record<string, unknown>)[LegacyTrustMarker];
           }
-          return false;
         }
-        if (modifier.$setOnInsert?._meteortypedmodelTrusted === true) {
-          delete modifier.$setOnInsert._meteortypedmodelTrusted;
-          // Clean up empty $setOnInsert
-          if (Object.keys(modifier.$setOnInsert).length === 0) {
-            delete modifier.$setOnInsert;
+        // Mongo rejects an empty operand, and stripping the marker can leave
+        // one behind (a client bundle from an older release sends the marker as
+        // a $set key of its own)
+        for (const [operator, operand] of Object.entries(modifier)) {
+          if (
+            operand &&
+            typeof operand === "object" &&
+            Object.keys(operand).length === 0
+          ) {
+            delete modifier[operator];
           }
-          return false;
         }
 
         // Check if any protected fields are in the modifier
@@ -964,20 +1089,13 @@ class Model<
         const modifiedFields = this.extractModifiedFields(modifier);
 
         for (const modifiedField of modifiedFields) {
-          // Check if this field or any parent field is protected
-          for (const protectedField of this.protectedFields) {
-            // Check exact match or if modified field is a subfield of protected field
-            if (
-              modifiedField === protectedField ||
-              modifiedField.startsWith(protectedField + ".") ||
-              protectedField.startsWith(modifiedField + ".")
-            ) {
-              throw new Meteor.Error(
-                "untrusted-field-modification",
-                `Cannot modify protected field '${protectedField}' from client code`,
-                protectedField,
-              );
-            }
+          const protectedField = this.collidingProtectedField(modifiedField);
+          if (protectedField) {
+            throw new Meteor.Error(
+              "untrusted-field-modification",
+              `Cannot modify protected field '${protectedField}' from client code`,
+              protectedField,
+            );
           }
         }
 
@@ -989,35 +1107,46 @@ class Model<
       },
     });
 
-    // Second deny rule: Clean and apply transforms
-    // This always returns false (doesn't actually deny) but modifies the document
+    // Second deny rule: kept as a registered no-op. Validation and cleaning
+    // both happen in the third rule (they share one parse), but an app's own
+    // rules are appended after these, and dropping a registration would shift
+    // the order in which they run.
     this.collection.deny({
-      insert: () => {
-        // The document is already validated by the Model's insertAsync method
-        // when called from the client, but this ensures validation happens
-        // even if the collection is accessed directly
-        return false;
-      },
-      update: () => {
-        // Same for updates
-        return false;
-      },
-      remove: () => {
-        return false;
-      },
+      insert: () => false,
+      update: () => false,
+      remove: () => false,
     });
 
-    // Third deny rule: Validate against schema
-    // This throws errors if validation fails, otherwise returns false
+    // Third deny rule: validate against the schema, and fill in the
+    // schema-managed values for protected fields.
+    //
+    // Both are async: the modifier-aware parse is (it is the same
+    // parseMongoModifierAsync the server's own write methods use), and Meteor 3
+    // awaits a promise-returning rule. @types/meteor still types the callbacks
+    // as returning a bare boolean, hence the cast (the package's own
+    // AllowRules/DenyRules types have the accurate signature).
     this.collection.deny({
-      insert: (userId, doc) => {
+      insert: async (_userId: string | null, doc: any) => {
         try {
-          // Run synchronous validation (parseAsync would require changing Meteor's API)
-          // We use safeParse to avoid throwing and handle the error ourselves
-          const result = this.schema.safeParse(doc);
+          this.assertPathsAreOnSchema(Object.keys(doc), "insert");
+          for (const [key, value] of Object.entries(doc)) {
+            this.assertNestedPathsAreOnSchema(value, [key], "insert");
+          }
+
+          // The operation context is what makes the auto-managed custom types
+          // produce a value (createdAt/createdBy and friends), so the parse
+          // that decides what those fields should hold has to run inside it,
+          // exactly as insertAsync does.
+          const result = await IsInsert.withValue(true, () =>
+            this.schema.safeParseAsync(doc),
+          );
           if (!result.success) {
             throw formatValidationErrorForClient(result.error, "insert");
           }
+          this.materializeProtectedFieldsIntoDoc(
+            doc,
+            result.data as Record<string, any>,
+          );
           return false;
         } catch (error) {
           // Re-throw Meteor.Error, convert others
@@ -1031,17 +1160,48 @@ class Model<
           );
         }
       },
-      update: (userId, doc, fieldNames, modifier) => {
+      update: async (
+        _userId: string | null,
+        _doc: unknown,
+        _fieldNames: string[],
+        modifier: any,
+      ) => {
         try {
-          // For updates, we need to validate the modifier against the relaxed schema
-          const result = this.relaxedSchema.safeParse(modifier);
-          if (!result.success) {
-            throw formatValidationErrorForClient(result.error, "update");
+          // A modifier's top-level keys are operators, so parsing it against
+          // the (relaxed) document schema exercises no field at all: every key
+          // in the shape is absent, every relaxed field accepts undefined, and
+          // the parse always succeeds. Up to 2.2.0 that was the whole of the
+          // update-side validation, which is to say there was none (see the
+          // 2.3.0 CHANGELOG). parseMongoModifierAsync is the modifier-aware
+          // path the server's own writes go through: it knows $set from $inc,
+          // resolves dotted keys against subdocument schemas, and parses each
+          // operand against the field's schema.
+          for (const [operator, operand] of Object.entries(modifier)) {
+            if (!operand || typeof operand !== "object") {
+              continue;
+            }
+            this.assertPathsAreOnSchema(
+              Object.keys(operand),
+              "update",
+              operator,
+            );
           }
+
+          const parsed = await parseMongoModifierAsync(
+            this.relaxedSchema,
+            modifier,
+          );
+
+          await this.assertUnsetIsLegal(modifier);
+
+          this.materializeProtectedFieldsIntoModifier(modifier, parsed);
           return false;
         } catch (error) {
           if (error instanceof Meteor.Error) {
             throw error;
+          }
+          if (error instanceof z.ZodError) {
+            throw formatValidationErrorForClient(error, "update");
           }
           throw new Meteor.Error(
             "validation-error",
@@ -1054,7 +1214,278 @@ class Model<
         // No validation needed for remove
         return false;
       },
-    });
+    } as any);
+  }
+
+  /**
+   * The protected field, if any, that a client-supplied path collides with:
+   * the field itself, something underneath it, or the object that contains it.
+   */
+  private collidingProtectedField(path: string): string | undefined {
+    for (const protectedField of this.protectedFields) {
+      if (
+        path === protectedField ||
+        path.startsWith(`${protectedField}.`) ||
+        protectedField.startsWith(`${path}.`)
+      ) {
+        return protectedField;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Reject client-supplied paths the schema doesn't know about. See
+   * schemaKnowsPath for why neither parse catches them.
+   */
+  private assertPathsAreOnSchema(
+    paths: string[],
+    operation: "insert" | "update",
+    operator?: string,
+  ): void {
+    for (const path of paths) {
+      if (schemaKnowsPath(this.schema, path)) {
+        continue;
+      }
+      throw new Meteor.Error(
+        "validation-error",
+        `Document failed validation for ${operation}`,
+        JSON.stringify({
+          issues: [
+            {
+              path,
+              message: `Unrecognized field '${path}'${
+                operator ? ` in ${operator}` : ""
+              }`,
+              code: "unrecognized_keys",
+            },
+          ],
+        }),
+      );
+    }
+  }
+
+  // Insert carries a whole document rather than dotted paths, so the off-schema
+  // check has to walk it. Only plain objects are descended into: anything else
+  // (a Date, a Uint8Array, an array's elements) is a value the parse validates,
+  // not a place fields hide.
+  private assertNestedPathsAreOnSchema(
+    value: unknown,
+    path: string[],
+    operation: "insert" | "update",
+  ): void {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      (value as object).constructor !== Object
+    ) {
+      return;
+    }
+    const keys = Object.keys(value as Record<string, unknown>);
+    this.assertPathsAreOnSchema(
+      keys.map((key) => path.concat(key).join(".")),
+      operation,
+    );
+    for (const key of keys) {
+      this.assertNestedPathsAreOnSchema(
+        (value as Record<string, unknown>)[key],
+        path.concat(key),
+        operation,
+      );
+    }
+  }
+
+  /**
+   * `$unset` is the one operator parseMongoModifierAsync passes through
+   * untouched — there is no value to parse — so what it would leave behind is
+   * checked here: a field the schema fills in (required, defaulted, or
+   * auto-managed) cannot be removed from the document by a client.
+   */
+  private async assertUnsetIsLegal(modifier: Record<string, any>): Promise<void> {
+    const unset = modifier.$unset;
+    if (!unset || typeof unset !== "object") {
+      return;
+    }
+    for (const path of Object.keys(unset)) {
+      const field = this.strictSchemaForPath(path);
+      if (!field) {
+        // Nothing to compare against; the off-schema check has already had its
+        // say about this path
+        continue;
+      }
+      const result = await IsUpdate.withValue(true, () =>
+        field.safeParseAsync(undefined),
+      );
+      if (!result.success || result.data !== undefined) {
+        throw new Meteor.Error(
+          "validation-error",
+          "Document failed validation for update",
+          JSON.stringify({
+            issues: [
+              {
+                path,
+                message: `Cannot unset field '${path}': the schema requires a value`,
+                code: "invalid_type",
+              },
+            ],
+          }),
+        );
+      }
+    }
+  }
+
+  // The unrelaxed schema for a dotted path, or undefined when the path can't be
+  // resolved. Unlike the relaxed schema this still says whether a field is
+  // required, which is what $unset has to know.
+  private strictSchemaForPath(path: string): z.ZodType | undefined {
+    let current: z.ZodType = this.schema as unknown as z.ZodType;
+    for (const part of path.split(".")) {
+      try {
+        current = getSchemaForField(current, part);
+      } catch (e) {
+        return undefined;
+      }
+      if (defOf(current).type === "never") {
+        return undefined;
+      }
+    }
+    return current;
+  }
+
+  /**
+   * Fill in the schema's own values for protected fields on a client-initiated
+   * write.
+   *
+   * The client strips protected fields before sending (see
+   * withoutProtectedFields) and the first deny rule refuses any that arrive
+   * anyway, so this is what keeps them populated: `updatedAt`, `updatedBy`,
+   * `createdAt`, `isAdmin: false` — whatever the schema materializes for a
+   * field the write does not carry. The value is computed here, on the server,
+   * by the same parse the server's own write methods use, so a client cannot
+   * influence it.
+   *
+   * The parsed modifier already holds them: parseMongoOperationAsync evaluates
+   * every key of the schema's shape, including absent ones, which is precisely
+   * how a server-side updateAsync materializes updatedAt.
+   */
+  private materializeProtectedFieldsIntoModifier(
+    modifier: Record<string, any>,
+    parsed: Record<string, any>,
+  ): void {
+    for (const field of this.protectedFields) {
+      const value = parsed.$set?.[field];
+      if (value === undefined) {
+        continue;
+      }
+      // Never fight the client's own write for a path: Mongo rejects a modifier
+      // that touches both a path and a descendant of it. (The first rule has
+      // already refused any modifier that names a protected field, so this only
+      // guards against an ancestor -- a $set of the object containing it.)
+      if (this.modifierTouchesPath(modifier, field)) {
+        continue;
+      }
+      modifier.$set = { ...(modifier.$set ?? {}), [field]: value };
+    }
+  }
+
+  private modifierTouchesPath(
+    modifier: Record<string, any>,
+    path: string,
+  ): boolean {
+    for (const operand of Object.values(modifier)) {
+      if (!operand || typeof operand !== "object") {
+        continue;
+      }
+      for (const key of Object.keys(operand as Record<string, unknown>)) {
+        if (
+          key === path ||
+          key.startsWith(`${path}.`) ||
+          path.startsWith(`${key}.`)
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // The insert equivalent: the parsed document holds the materialized values.
+  // A nested protected field is only filled in when the document already
+  // carries its parent object -- when it doesn't, the field is absent along
+  // with everything else under that parent, and inventing the parent here would
+  // store a different object than the schema's own default for it.
+  private materializeProtectedFieldsIntoDoc(
+    doc: Record<string, any>,
+    parsed: Record<string, any>,
+  ): void {
+    for (const field of this.protectedFields) {
+      const parts = field.split(".");
+      const leaf = parts[parts.length - 1]!;
+      let source: any = parsed;
+      let target: any = doc;
+      let reachable = true;
+      for (const part of parts.slice(0, -1)) {
+        source = source?.[part];
+        target = target?.[part];
+        if (!target || typeof target !== "object") {
+          reachable = false;
+          break;
+        }
+      }
+      if (!reachable) {
+        continue;
+      }
+      const value = source?.[leaf];
+      if (value === undefined) {
+        continue;
+      }
+      target[leaf] = value;
+    }
+  }
+
+  /**
+   * Drop every protected field from a write that is about to leave the client.
+   *
+   * The Model methods parse before writing, and that parse materializes
+   * schema-managed fields — `updatedAt`, defaults — including protected ones.
+   * Sending them would be indistinguishable from a client setting them by hand,
+   * which is the whole reason 2.2.0 needed a trust marker in the payload (and
+   * the reason that marker was forgeable). So they are not sent: the server
+   * computes them in the validation deny rule instead.
+   *
+   * Returns a value with the fields removed, sharing structure with the
+   * original wherever nothing had to change.
+   */
+  private withoutProtectedFields<T extends Record<string, any>>(doc: T): T {
+    let result: T = doc;
+    for (const field of this.protectedFields) {
+      result = deletePath(result, field.split("."));
+    }
+    return result;
+  }
+
+  // The modifier equivalent. A modifier's keys are whole dotted paths rather
+  // than nested objects, so the protected ones are dropped operand by operand.
+  private withoutProtectedFieldsInModifier<T extends Record<string, any>>(
+    modifier: T,
+  ): T {
+    const result: Record<string, any> = {};
+    for (const [operator, operand] of Object.entries(modifier)) {
+      if (!operand || typeof operand !== "object") {
+        result[operator] = operand;
+        continue;
+      }
+      const kept = Object.fromEntries(
+        Object.entries(operand as Record<string, unknown>).filter(
+          ([key]) => !this.collidingProtectedField(key),
+        ),
+      );
+      // Mongo rejects an empty operand
+      if (Object.keys(kept).length > 0) {
+        result[operator] = kept;
+      }
+    }
+    return result as T;
   }
 
   /**
@@ -1258,16 +1689,15 @@ class Model<
       },
     );
     try {
-      // Add a marker to indicate this is a trusted Model method transform.
-      // Deny rules check the marker and remove it before the write reaches
-      // MongoDB, but they only run for client-initiated operations. Adding it
-      // server-side would persist it into the document, so only mark on the
-      // client.
-      const markedDoc: any = Meteor.isClient
-        ? { ...parsed, _meteortypedmodelTrusted: true }
+      // The parse above materialized the schema's protected fields (defaults,
+      // timestamps, the acting user). A client doesn't get to send those: the
+      // server recomputes them in the validation deny rule. See
+      // withoutProtectedFields.
+      const payload: any = Meteor.isClient
+        ? this.withoutProtectedFields(parsed as Record<string, any>)
         : parsed;
       return (await this.collection.insertAsync(
-        markedDoc,
+        payload,
       )) as z.output<IdSchema>;
     } catch (e) {
       formatValidationError(e);
@@ -1361,14 +1791,17 @@ class Model<
       modifier,
     );
     try {
-      // Only mark on the client -- see the note in insertAsync.
-      const markedModifier: any = Meteor.isClient
-        ? {
-            ...parsed,
-            $set: { ...parsed.$set, _meteortypedmodelTrusted: true }
-          }
+      // Only strip on the client -- see the note in insertAsync.
+      const payload: any = Meteor.isClient
+        ? this.withoutProtectedFieldsInModifier(parsed)
         : parsed;
-      return await this.collection.updateAsync(selector, markedModifier, mongoOptions);
+      // Stripping can empty the modifier out entirely (an update whose only
+      // parsed content was a materialized `updatedAt`). Nothing left to write,
+      // and Mongo rejects an empty modifier.
+      if (Object.keys(payload).length === 0) {
+        return 0;
+      }
+      return await this.collection.updateAsync(selector, payload, mongoOptions);
     } catch (e) {
       formatValidationError(e);
       throw e;
@@ -1418,16 +1851,18 @@ class Model<
       modifier,
     );
     try {
-      // Only mark on the client -- see the note in insertAsync.
-      const markedModifier: any = Meteor.isClient
-        ? {
-            ...parsed,
-            $setOnInsert: { ...parsed.$setOnInsert, _meteortypedmodelTrusted: true }
-          }
+      // Only strip on the client -- see the note in insertAsync. (Meteor
+      // refuses a client-initiated upsert on a collection with allow/deny rules
+      // at all, so in practice this path is the client's own simulation.)
+      const payload: any = Meteor.isClient
+        ? this.withoutProtectedFieldsInModifier(parsed)
         : parsed;
+      if (Object.keys(payload).length === 0) {
+        return { numberAffected: 0 } as any;
+      }
       return (await this.collection.upsertAsync(
         selector,
-        markedModifier,
+        payload,
         options,
       )) as any;
     } catch (e) {

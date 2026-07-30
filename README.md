@@ -243,7 +243,10 @@ The `typed:model` package provides automatic schema validation for client-side d
 When you create a Model, validation deny rules are automatically applied to the underlying Mongo.Collection. These rules:
 
 - **Run only for client-initiated operations** (server-side code is trusted and bypasses these rules)
-- **Validate all documents** against your Zod schema before they reach the database
+- **Validate inserted documents** against your Zod schema, in insert context, before they reach the database
+- **Validate update modifiers operator by operator** — `$set`, `$inc`, `$push` and friends are parsed against the schema of the field each key names, dotted paths included, using the same modifier-aware parse the server's own write methods use
+- **Reject off-schema fields** in a document or a modifier, and refuse a `$unset` of a field the schema requires, defaults or auto-manages
+- **Reject operators this package cannot parse** (`$pop`, `$bit`, `$currentDate`, `$rename`) rather than writing them unvalidated — use a Meteor method for those
 - **Work even with direct collection access** (e.g., `model.collection.insertAsync()`)
 - **Format Zod errors** as Meteor errors for consistent error handling
 
@@ -374,6 +377,21 @@ if (Meteor.isServer) {
 - **Works everywhere**: Protects even if collection is accessed directly
 - **Defense in depth**: Uses Meteor's `deny()` system under the hood
 - **Auto-protected helpers**: `withCommon`, `withTimestamps`, and `withUsers` automatically protect their fields
+
+**How a protected field gets its value on a client write**
+
+A client never supplies one — not even indirectly. `Model.insertAsync()` and
+`Model.updateAsync()` parse before writing, and that parse materializes
+schema-managed fields (`updatedAt`, `createdBy`, defaults), so on the client
+those fields are *stripped* from the write; the server recomputes them from the
+schema in its validation deny rule and writes those values instead. A protected
+field arriving from a client is refused outright, with no exception, so
+`updatedAt` reflects the server's clock and `createdBy`/`updatedBy` the DDP
+connection's `userId`.
+
+*(Before 2.3.0 the client sent those values with a marker asking the server to
+trust them, and that marker was forgeable — see the
+[2.3.0 changelog](CHANGELOG.md).)*
 
 See [Custom Types - denyUntrusted](docs/CUSTOM_TYPES.md#denyuntrusted) for detailed documentation and examples.
 

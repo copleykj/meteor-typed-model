@@ -286,7 +286,9 @@ function arrayToSchema(def: z.core.$ZodArrayDef<any>): JsonSchema {
 // A zod 4 object's treatment of unknown keys lives in its catchall: absent
 // (strip) or ZodNever (strict) reject/ignore unknown keys, ZodUnknown/ZodAny
 // (loose/passthrough) accept them, and any other schema validates them.
-function catchallOf(def: z.core.$ZodObjectDef): z.core.$ZodType | undefined {
+export function catchallOf(
+  def: z.core.$ZodObjectDef,
+): z.core.$ZodType | undefined {
   const { catchall } = def;
   if (!catchall || defOf(catchall).type === "never") {
     return undefined;

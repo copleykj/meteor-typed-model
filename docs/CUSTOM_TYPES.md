@@ -803,6 +803,13 @@ await Tasks.collection.insertAsync({
 - Server-side code via **Meteor Methods** is trusted (treated as server context)
 - Direct server-side collection access **bypasses** deny rules (by Meteor design)
 - Client calls via **DDP always trigger** deny rules
+- A protected field in a client write is refused **unconditionally** — no
+  marker, flag or option exempts a client-initiated write (as of 2.3.0; earlier
+  versions honored a marker in the payload, which a client could forge)
+- The values are computed **on the server**: the client-side Model methods strip
+  protected fields from the write and the validation deny rule fills them back
+  in from the schema, so `updatedAt` is the server's clock and
+  `createdBy`/`updatedBy` the DDP connection's `userId`
 
 **Migration from collection2/simple-schema:**
 
